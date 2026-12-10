@@ -26,6 +26,15 @@ npm run preview
 - Empresas, usuários pendentes, vínculos por empresa e alternância de empresa.
 - Login, aprovação de usuários e dados por empresa no Supabase, com cópia local no IndexedDB e suporte a instalação como PWA.
 
+## Versões
+
+A versão do sistema fica em `package.json` e aparece no menu lateral e em Configurações. A cada atualização publicada:
+
+1. Aumente a versão em `package.json` (MAJOR.MINOR.PATCH): PATCH para correções, MINOR para funcionalidades novas, MAJOR para mudanças grandes.
+2. Adicione a nova versão no topo de `src/changelog.ts`, com data, título e o que mudou. Esse texto aparece na tela de Novidades.
+
+O `npm run build` falha se as duas versões não baterem. Quem estiver com o app aberto recebe o aviso "Nova versão disponível" em até 5 minutos, e as novidades aparecem automaticamente na primeira abertura depois da atualização.
+
 ## Supabase
 
 1. Defina `VITE_SUPABASE_URL` e `VITE_SUPABASE_ANON_KEY` em `.env.local` (e nas variáveis de ambiente da Vercel). Sem elas, o app roda em modo local de demonstração.
