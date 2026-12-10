@@ -22,6 +22,7 @@ export interface CompanySnapshotPayload {
   movements: unknown[];
   receivables: unknown[];
   budgets: unknown[];
+  catalogs?: unknown[];
 }
 
 export class SnapshotConflictError extends Error {

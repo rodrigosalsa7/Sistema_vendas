@@ -25,12 +25,14 @@ import {
   Plus,
   Search,
   Settings,
+  Share2,
   ShoppingBag,
   ShoppingCart,
   Sun,
   Smartphone,
   Store,
   Truck,
+  Trash2,
   TriangleAlert,
   UserPlus,
   UsersRound,
@@ -38,7 +40,7 @@ import {
   X,
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
-import { db, seedDatabase, type AccountRole, type AccountStatus, type Budget, type Client, type Company, type CompanyMembership, type Product, type Receivable, type Sale, type StockMovement, type UserAccount } from './db';
+import { db, seedDatabase, type AccountRole, type AccountStatus, type Budget, type Catalog, type Client, type Company, type CompanyMembership, type Product, type Receivable, type Sale, type StockMovement, type UserAccount } from './db';
 import { fetchCompanySnapshot, fetchRemoteVersion, isSupabaseConfigured, saveCompanySnapshot, SnapshotConflictError, supabase, type CompanySnapshotPayload } from './supabase';
 import type { Session } from '@supabase/supabase-js';
 
@@ -90,6 +92,14 @@ function compressImage(file: File, maxSide = 900, quality = 0.8): Promise<string
     image.src = url;
   });
 }
+const roleDescriptions: Record<AccountRole, string> = {
+  'general-admin': 'Acesso total: todas as empresas, usuários e configurações.',
+  'company-admin': 'Administra as empresas selecionadas.',
+  manager: 'Gerencia vendas, produtos, estoque e financeiro das empresas selecionadas.',
+  seller: 'Registra vendas, orçamentos e clientes.',
+  stock: 'Cuida de produtos e movimentações de estoque.',
+  finance: 'Acompanha recebimentos e relatórios financeiros.',
+};
 const roleLabels: Record<AccountRole, string> = {
   'general-admin': 'Administrador geral',
   'company-admin': 'Administrador da empresa',
@@ -107,6 +117,7 @@ function App() {
   const [receivables, setReceivables] = useState<Receivable[]>([]);
   const [budgets, setBudgets] = useState<Budget[]>([]);
   const [movements, setMovements] = useState<StockMovement[]>([]);
+  const [catalogs, setCatalogs] = useState<Catalog[]>([]);
   const [companies, setCompanies] = useState<Company[]>([]);
   const [userAccounts, setUserAccounts] = useState<UserAccount[]>([]);
   const [memberships, setMemberships] = useState<CompanyMembership[]>([]);
@@ -154,10 +165,12 @@ function App() {
   const [installEvent, setInstallEvent] = useState<InstallPromptEvent | null>(null);
   const [showInstallHelp, setShowInstallHelp] = useState(false);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const [editingCompanyId, setEditingCompanyId] = useState<number | null>(null);
+  const [catalogEditor, setCatalogEditor] = useState<Catalog | 'new' | null>(null);
 
   const refresh = async (companyId = activeCompanyId) => {
     if (!companyId) return;
-    const [nextProducts, nextClients, nextSales, nextReceivables, nextBudgets, nextMovements, nextCompanies, nextAccounts, nextMemberships] = await Promise.all([
+    const [nextProducts, nextClients, nextSales, nextReceivables, nextBudgets, nextMovements, nextCompanies, nextAccounts, nextMemberships, nextCatalogs] = await Promise.all([
       db.products.where('companyId').equals(companyId).toArray(),
       db.clients.where('companyId').equals(companyId).toArray(),
       db.sales.where('companyId').equals(companyId).toArray().then((items) => items.sort((a, b) => b.createdAt.localeCompare(a.createdAt))),
@@ -167,6 +180,7 @@ function App() {
       db.companies.orderBy('name').toArray(),
       db.userAccounts.toArray(),
       db.memberships.toArray(),
+      db.catalogs.where('companyId').equals(companyId).toArray().then((items) => items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))),
     ]);
     setProducts(nextProducts);
     setClients(nextClients);
@@ -174,9 +188,10 @@ function App() {
     setReceivables(nextReceivables);
     setBudgets(nextBudgets);
     setMovements(nextMovements);
-    setCompanies(nextCompanies);
-    setUserAccounts(nextAccounts);
+    setCompanies(supabase ? nextCompanies.filter((company) => company.remoteId) : nextCompanies);
+    setUserAccounts(supabase ? nextAccounts.filter((account) => account.remoteId) : nextAccounts);
     setMemberships(nextMemberships);
+    setCatalogs(nextCatalogs);
     setLoading(false);
   };
 
@@ -184,13 +199,14 @@ function App() {
     if (!supabase || !companyId) return;
     const company = await db.companies.get(companyId);
     if (!company?.remoteId) return;
-    const [companyProducts, companyClients, companySales, companyMovements, companyReceivables, companyBudgets] = await Promise.all([
+    const [companyProducts, companyClients, companySales, companyMovements, companyReceivables, companyBudgets, companyCatalogs] = await Promise.all([
       db.products.where('companyId').equals(companyId).toArray(),
       db.clients.where('companyId').equals(companyId).toArray(),
       db.sales.where('companyId').equals(companyId).toArray(),
       db.movements.where('companyId').equals(companyId).toArray(),
       db.receivables.where('companyId').equals(companyId).toArray(),
       db.budgets.where('companyId').equals(companyId).toArray(),
+      db.catalogs.where('companyId').equals(companyId).toArray(),
     ]);
     const withoutLocalCompanyId = <T extends { companyId: number }>(items: T[]) => items.map(({ companyId: _localCompanyId, ...item }) => item);
     try {
@@ -201,6 +217,7 @@ function App() {
         movements: withoutLocalCompanyId(companyMovements),
         receivables: withoutLocalCompanyId(companyReceivables),
         budgets: withoutLocalCompanyId(companyBudgets),
+        catalogs: withoutLocalCompanyId(companyCatalogs),
       });
       return true;
     } catch (error) {
@@ -234,7 +251,7 @@ function App() {
 
   const hydrateCompanySnapshot = async (companyId: number, snapshot: CompanySnapshotPayload) => {
     const rowsForCompany = <T extends object>(items: unknown[] | undefined) => (items ?? []).map((item) => ({ ...(item as T), companyId }));
-    await db.transaction('rw', [db.products, db.clients, db.sales, db.movements, db.receivables, db.budgets], async () => {
+    await db.transaction('rw', [db.products, db.clients, db.sales, db.movements, db.receivables, db.budgets, db.catalogs], async () => {
       await Promise.all([
         db.products.where('companyId').equals(companyId).delete(),
         db.clients.where('companyId').equals(companyId).delete(),
@@ -242,6 +259,7 @@ function App() {
         db.movements.where('companyId').equals(companyId).delete(),
         db.receivables.where('companyId').equals(companyId).delete(),
         db.budgets.where('companyId').equals(companyId).delete(),
+        db.catalogs.where('companyId').equals(companyId).delete(),
       ]);
       if (snapshot.products?.length) await db.products.bulkPut(rowsForCompany<Product>(snapshot.products));
       if (snapshot.clients?.length) await db.clients.bulkPut(rowsForCompany<Client>(snapshot.clients));
@@ -249,6 +267,7 @@ function App() {
       if (snapshot.movements?.length) await db.movements.bulkPut(rowsForCompany<StockMovement>(snapshot.movements));
       if (snapshot.receivables?.length) await db.receivables.bulkPut(rowsForCompany<Receivable>(snapshot.receivables));
       if (snapshot.budgets?.length) await db.budgets.bulkPut(rowsForCompany<Budget>(snapshot.budgets));
+      if (snapshot.catalogs?.length) await db.catalogs.bulkPut(rowsForCompany<Catalog>(snapshot.catalogs));
     });
   };
 
@@ -269,7 +288,7 @@ function App() {
     }
 
     const [companyResult, membershipResult, profileResult] = await Promise.all([
-      supabase.from('companies').select('id,name,city,created_at').order('name'),
+      supabase.from('companies').select('*').order('name'),
       supabase.from('company_memberships').select('user_id,company_id,role,status'),
       supabase.from('profiles').select('id,email,full_name,role,access_status,created_at'),
     ]);
@@ -284,12 +303,13 @@ function App() {
       const localCompanies = await db.companies.toArray();
       // Match only by remote id, so demo/local data in this browser is never uploaded to the cloud.
       let localCompany = localCompanies.find((item) => item.remoteId === remoteCompany.id);
-      if (localCompany?.id && (localCompany.name !== remoteCompany.name || localCompany.city !== (remoteCompany.city ?? undefined))) {
-        await db.companies.update(localCompany.id, { name: remoteCompany.name, city: remoteCompany.city ?? undefined });
+      const companyData = { name: remoteCompany.name, city: remoteCompany.city ?? undefined, active: remoteCompany.active !== false };
+      if (localCompany?.id) {
+        await db.companies.update(localCompany.id, companyData);
         localCompany = await db.companies.get(localCompany.id);
       }
       if (!localCompany?.id) {
-        const id = await db.companies.add({ remoteId: remoteCompany.id, name: remoteCompany.name, city: remoteCompany.city ?? undefined, createdAt: remoteCompany.created_at });
+        const id = await db.companies.add({ remoteId: remoteCompany.id, ...companyData, createdAt: remoteCompany.created_at });
         localCompany = await db.companies.get(id);
       }
       if (localCompany?.id) localCompanyIds.set(remoteCompany.id, localCompany.id);
@@ -315,6 +335,8 @@ function App() {
     }
 
     const remoteMemberships = membershipResult.data ?? [];
+    // Rebuild links from the server so removed accesses disappear on this device too.
+    await db.memberships.clear();
     if (profile.role === 'general-admin') {
       for (const company of cloudCompanies) {
         const localCompanyId = localCompanyIds.get(company.id);
@@ -325,7 +347,8 @@ function App() {
     for (const membership of remoteMemberships) {
       const localCompanyId = localCompanyIds.get(membership.company_id);
       const localUserId = localUserIds.get(membership.user_id);
-      if (localCompanyId && localUserId && membership.status === 'active') {
+      // Other users' links are shown even when disabled (for editing); the signed-in user only gets active ones.
+      if (localCompanyId && localUserId && (membership.status === 'active' || membership.user_id !== profile.id)) {
         await db.memberships.put({ userId: localUserId, remoteUserId: membership.user_id, companyId: localCompanyId });
       }
     }
@@ -334,8 +357,9 @@ function App() {
     if (!localUserId) throw new Error('Não foi possível vincular o perfil autenticado.');
     setDemoAdminId(localUserId);
     const savedRemoteCompanyId = localStorage.getItem('vf-active-company-remote');
+    const activeCloudCompanies = cloudCompanies.filter((company) => company.active !== false);
     const allowedRemoteCompanyIds = profile.role === 'general-admin'
-      ? cloudCompanies.map((company) => company.id)
+      ? (activeCloudCompanies.length ? activeCloudCompanies : cloudCompanies).map((company) => company.id)
       : remoteMemberships.filter((membership) => membership.status === 'active').map((membership) => membership.company_id);
     const chosenRemoteCompanyId = allowedRemoteCompanyIds.includes(savedRemoteCompanyId ?? '') ? savedRemoteCompanyId! : allowedRemoteCompanyIds[0];
     const chosenLocalCompanyId = localCompanyIds.get(chosenRemoteCompanyId);
@@ -453,7 +477,7 @@ function App() {
   const pageTitle = navigation.find((item) => item.id === view)?.label ?? 'Início';
   const activeCompany = companies.find((company) => company.id === activeCompanyId);
   const storeName = activeCompany?.name ?? "Barcelo's Jóias";
-  const accessibleCompanies = companies.filter((company) => memberships.some((membership) => membership.userId === demoAdminId && membership.companyId === company.id));
+  const accessibleCompanies = companies.filter((company) => company.active !== false && memberships.some((membership) => membership.userId === demoAdminId && membership.companyId === company.id));
   const activeProducts = products.filter((product) => product.active);
   const lowStock = activeProducts.filter((product) => product.stock <= product.minimumStock);
   const cartTotal = cart.reduce((total, item) => {
@@ -530,7 +554,7 @@ function App() {
     if (supabase && company?.remoteId) {
       localStorage.setItem('vf-active-company-remote', company.remoteId);
       const snapshot = await fetchCompanySnapshot(company.remoteId);
-      if (snapshot) await hydrateCompanySnapshot(companyId, snapshot);
+      await hydrateCompanySnapshot(companyId, snapshot ?? emptySnapshot);
     }
     await refresh(companyId);
     notify(`Empresa alterada para ${company?.name ?? 'empresa'}.`);
@@ -578,6 +602,68 @@ function App() {
     });
     await refresh();
     notify('Usuário adicionado como pendente de aprovação.');
+  };
+
+  const updateCompany = async (companyId: number, changes: { name?: string; city?: string; active?: boolean }) => {
+    const company = companies.find((entry) => entry.id === companyId);
+    if (!company) return;
+    const name = changes.name !== undefined ? changes.name.trim() : company.name;
+    if (!name) return notify('Informe o nome da empresa.');
+    const city = changes.city !== undefined ? changes.city.trim() || undefined : company.city;
+    const active = changes.active ?? company.active !== false;
+    if (!active && accessibleCompanies.filter((entry) => entry.active !== false && entry.id !== companyId).length === 0) {
+      return notify('Não é possível desabilitar a única empresa ativa.');
+    }
+    if (supabase && company.remoteId) {
+      const update: Record<string, unknown> = { name, city: city ?? null };
+      if (changes.active !== undefined) update.active = active;
+      const { error } = await supabase.from('companies').update(update).eq('id', company.remoteId);
+      if (error) {
+        return notify(error.message.includes('active')
+          ? 'Para desabilitar empresas, execute o script 20261210120000_company_status_user_edit.sql no Supabase.'
+          : error.message);
+      }
+    }
+    await db.companies.update(companyId, { name, city, active });
+    if (!active && companyId === activeCompanyId) {
+      const next = accessibleCompanies.find((entry) => entry.active !== false && entry.id !== companyId);
+      if (next?.id) await changeCompany(next.id);
+    } else {
+      await refresh();
+    }
+    notify(changes.active === undefined ? 'Empresa atualizada.' : active ? `Empresa ${name} reativada.` : `Empresa ${name} desabilitada.`);
+  };
+
+  const saveUserAccess = async (userId: number, name: string, role: AccountRole, companyIds: number[], approve: boolean) => {
+    const account = userAccounts.find((user) => user.id === userId);
+    if (!account) return false;
+    if (!companyIds.length) { notify('Selecione ao menos uma empresa.'); return false; }
+    if (userId === demoAdminId && role !== 'general-admin' && account.role === 'general-admin') { notify('Você não pode remover seu próprio perfil de administrador geral.'); return false; }
+    if (supabase && account.remoteId) {
+      const remoteCompanyIds = companyIds.map((id) => companies.find((company) => company.id === id)?.remoteId);
+      if (remoteCompanyIds.some((id) => !id)) { notify('Uma empresa selecionada ainda não está no banco remoto.'); return false; }
+      const { error } = await supabase.rpc('update_user_access', { target_user_id: account.remoteId, new_full_name: name.trim(), new_role: role, company_ids: remoteCompanyIds });
+      if (error) {
+        notify(error.message.includes('update_user_access')
+          ? 'Execute o script 20261210120000_company_status_user_edit.sql no Supabase para habilitar a edição de usuários.'
+          : error.message);
+        return false;
+      }
+      if (approve) {
+        const { error: statusError } = await supabase.rpc('set_user_access', { target_user_id: account.remoteId, new_status: 'active' });
+        if (statusError) { notify(statusError.message); return false; }
+      }
+      if (authSession) await loadCloudContext(authSession);
+    } else {
+      await db.transaction('rw', db.userAccounts, db.memberships, async () => {
+        await db.userAccounts.update(userId, { name: name.trim() || account.name, role, ...(approve ? { status: 'active' as const } : {}) });
+        await db.memberships.where('userId').equals(userId).delete();
+        await db.memberships.bulkPut(companyIds.map((companyId) => ({ userId, companyId })));
+      });
+      await refresh();
+    }
+    notify(approve ? `Acesso de ${name.trim() || account.name} aprovado.` : 'Usuário atualizado.');
+    return true;
   };
 
   const updateUserStatus = async (userId: number, status: AccountStatus) => {
@@ -656,31 +742,52 @@ function App() {
     setModal('product');
   };
 
-  const downloadCatalog = () => {
-    const doc = new jsPDF();
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(20);
-    doc.text(storeName, 18, 22);
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(10);
-    if (activeCompany?.city) doc.text(activeCompany.city, 18, 30);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(15);
-    doc.text('Catálogo de produtos', 18, 46);
-    doc.setFont('helvetica', 'normal');
-    let y = 60;
-    for (const product of activeProducts) {
-      if (y > 275) {
-        doc.addPage();
-        y = 20;
+  const exportCatalog = async (catalog: Catalog | null, mode: 'share' | 'download') => {
+    const items = catalog
+      ? catalog.productIds.map((id) => activeProducts.find((product) => product.id === id)).filter((product): product is Product => Boolean(product))
+      : activeProducts.slice().sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+    if (!items.length) return notify('Este catálogo não tem produtos ativos.');
+    const title = catalog?.name ?? 'Catálogo de produtos';
+    const doc = buildCatalogPdf({ storeName, city: activeCompany?.city, title, subtitle: catalog?.subtitle, products: items, showPrices: catalog?.showPrices ?? true, color: companyColor });
+    const fileName = `catalogo-${fileSlug(storeName)}-${fileSlug(title)}.pdf`;
+    if (mode === 'share') {
+      const file = new File([doc.output('blob')], fileName, { type: 'application/pdf' });
+      try {
+        if (navigator.canShare?.({ files: [file] })) {
+          await navigator.share({ files: [file], title: `${storeName} - ${title}` });
+          return;
+        }
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') return;
       }
-      doc.text(product.name, 18, y);
-      doc.text(product.category, 110, y);
-      doc.text(money(product.priceCents), 190, y, { align: 'right' });
-      y += 8;
     }
-    doc.save(`catalogo-${fileSlug(storeName)}.pdf`);
-    notify('Catálogo baixado em PDF. Você já pode compartilhar o arquivo com seus clientes.');
+    doc.save(fileName);
+    notify('Catálogo baixado em PDF. Agora é só enviar o arquivo ao cliente.');
+  };
+
+  const saveCatalog = async (data: { name: string; subtitle: string; showPrices: boolean; productIds: number[] }) => {
+    if (!activeCompanyId) return;
+    const name = data.name.trim();
+    if (!name || !data.productIds.length) return notify('Informe o nome e escolha ao menos um produto.');
+    await pullLatestSnapshot();
+    const now = new Date().toISOString();
+    const record = { name, subtitle: data.subtitle.trim() || undefined, showPrices: data.showPrices, productIds: data.productIds, updatedAt: now };
+    const editing = catalogEditor !== 'new' ? catalogEditor : null;
+    if (editing?.id && await db.catalogs.get(editing.id)) await db.catalogs.update(editing.id, record);
+    else await db.catalogs.add({ ...record, companyId: activeCompanyId, createdAt: now });
+    if (supabase && !(await syncCompanySnapshot())) return;
+    setCatalogEditor(null);
+    await refresh();
+    notify(`Catálogo ${name} salvo.`);
+  };
+
+  const deleteCatalog = async (catalog: Catalog) => {
+    if (!catalog.id || !window.confirm(`Excluir o catálogo ${catalog.name}?`)) return;
+    await pullLatestSnapshot();
+    await db.catalogs.delete(catalog.id);
+    if (supabase && !(await syncCompanySnapshot())) return;
+    await refresh();
+    notify('Catálogo excluído.');
   };
 
   const completeSale = async () => {
@@ -1013,10 +1120,10 @@ function App() {
             </>}
             {view === 'clients' && <><ClientsPage clients={filteredClients} onNew={() => setModal('client')} /><ClientHistoryBrowser clients={filteredClients} onSelect={(client) => { setSelectedHistoryClient(client); setModal('history'); }} /></>}
             {view === 'inventory' && <><InventoryPage products={filteredProducts} movements={movements} onNew={() => openProductForm()} onStock={openStock} /><ProductPricingEditor products={filteredProducts} onEdit={openProductForm} /></>}
-            {view === 'catalog' && <><CatalogPage products={activeProducts} /><CatalogExportPanel products={activeProducts} onExport={downloadCatalog} /></>}
+            {view === 'catalog' && <CatalogPage products={activeProducts} catalogs={catalogs} storeName={storeName} onNew={() => setCatalogEditor('new')} onEdit={setCatalogEditor} onDelete={(catalog) => void deleteCatalog(catalog)} onExport={(catalog, mode) => void exportCatalog(catalog, mode)} />}
             {view === 'finance' && <><FinancePage sales={sales} /><ReceivablesPanel receivables={receivables} /></>}
             {view === 'reports' && <ReportsPage sales={sales} products={activeProducts} clientsCount={clients.length} />}
-            {view === 'settings' && <><SettingsPage onInstall={() => void installApp()} companyName={storeName} cloudMode={Boolean(supabase)} /><ThemePromotionSettings theme={theme} setTheme={setTheme} companyColor={companyColor} setCompanyColor={setCompanyColor} promotionDays={promotionDays} setPromotionDays={setPromotionDays} promotionStart={promotionStart} setPromotionStart={setPromotionStart} promotionEnd={promotionEnd} setPromotionEnd={setPromotionEnd} />{(!supabase || cloudRole === 'general-admin') ? <UserAccessSettings cloudMode={Boolean(supabase)} companies={companies} users={userAccounts} memberships={memberships} currentUserId={demoAdminId} onCreateCompany={createCompany} onCreateUser={createUserAccount} onUpdateStatus={updateUserStatus} onDeleteUser={deleteUserAccount} /> : <div className="access-demo-notice"><UsersRound size={16} /><span>O gerenciamento global de usuários e empresas é exclusivo do administrador geral. Solicite a ele qualquer alteração de acesso.</span></div>}</>}
+            {view === 'settings' && <><SettingsPage onInstall={() => void installApp()} companyName={storeName} companyCity={activeCompany?.city} cloudMode={Boolean(supabase)} onEdit={(!supabase || cloudRole === 'general-admin') && activeCompanyId ? () => setEditingCompanyId(activeCompanyId) : undefined} /><ThemePromotionSettings theme={theme} setTheme={setTheme} companyColor={companyColor} setCompanyColor={setCompanyColor} promotionDays={promotionDays} setPromotionDays={setPromotionDays} promotionStart={promotionStart} setPromotionStart={setPromotionStart} promotionEnd={promotionEnd} setPromotionEnd={setPromotionEnd} />{(!supabase || cloudRole === 'general-admin') ? <UserAccessSettings cloudMode={Boolean(supabase)} companies={companies} users={userAccounts} memberships={memberships} currentUserId={demoAdminId} onCreateCompany={createCompany} onEditCompany={setEditingCompanyId} onToggleCompany={(companyId, active) => void updateCompany(companyId, { active })} onCreateUser={createUserAccount} onSaveUser={saveUserAccess} onUpdateStatus={updateUserStatus} onDeleteUser={deleteUserAccount} /> : <div className="access-demo-notice"><UsersRound size={16} /><span>O gerenciamento global de usuários e empresas é exclusivo do administrador geral. Solicite a ele qualquer alteração de acesso.</span></div>}</>}
           </div>
         )}
       </main>
@@ -1031,8 +1138,11 @@ function App() {
           <MoreHorizontal size={19} /><span>Mais</span>
         </button>
       </nav>
-      {mobileMoreOpen && <div className="mobile-more-menu">{navigation.slice(5).map(({ id, label, icon: Icon }) => <button key={id} type="button" className={view === id ? 'selected' : ''} onClick={() => { setView(id); setQuery(''); setMobileMoreOpen(false); }}><Icon size={17} />{label}</button>)}</div>}
+      {mobileMoreOpen && <button className="mobile-more-backdrop" type="button" aria-label="Fechar menu" onClick={() => setMobileMoreOpen(false)} />}
+      {mobileMoreOpen && <div className="mobile-more-menu" role="menu">{navigation.slice(5).map(({ id, label, icon: Icon }) => <button key={id} type="button" className={view === id ? 'selected' : ''} onClick={() => { setView(id); setQuery(''); setMobileMoreOpen(false); }}><Icon size={17} />{label}</button>)}</div>}
 
+      {catalogEditor && <CatalogEditorModal catalog={catalogEditor === 'new' ? null : catalogEditor} products={activeProducts} onClose={() => setCatalogEditor(null)} onSave={saveCatalog} />}
+      {editingCompanyId !== null && (() => { const company = companies.find((entry) => entry.id === editingCompanyId); return company ? <CompanyEditModal company={company} onClose={() => setEditingCompanyId(null)} onSave={async (name, city) => { await updateCompany(company.id!, { name, city }); setEditingCompanyId(null); }} /> : null; })()}
       {modal && <ModalShell title={modal === 'product' ? editProduct ? 'Editar produto' : 'Novo produto' : modal === 'client' ? 'Novo cliente' : modal === 'history' ? `Compras de ${selectedHistoryClient?.name ?? 'cliente'}` : stockMode === 'entry' ? 'Entrada de estoque' : 'Saída de estoque'} onClose={() => { setModal(null); setStockProduct(null); setSelectedHistoryClient(null); }}>
         {modal === 'product' && <form className="form-stack" onSubmit={(event) => void saveProduct(event)}>
           <p className="form-hint">{editProduct ? `Código ${editProduct.code} · o estoque é ajustado na tela de estoque.` : 'O código será preenchido automaticamente.'}</p>
@@ -1145,8 +1255,193 @@ function InventoryPage({ products, movements, onNew, onStock }: { products: Prod
   return <><PageIntro eyebrow="PRODUTOS E ESTOQUE" title="Tudo em ordem, peça por peça." description="Acompanhe seus produtos e mantenha o estoque atualizado." action={<button className="button-primary" type="button" onClick={onNew}><Plus size={17} /> Novo produto</button>} /><section className="inventory-stats"><div className="inventory-stat"><span>Produtos ativos</span><strong>{products.length}</strong></div><div className="inventory-stat"><span>Unidades em estoque</span><strong>{totalUnits}</strong></div><div className="inventory-stat"><span>Abaixo do mínimo</span><strong className={products.some((product) => product.stock <= product.minimumStock) ? 'warn-text' : ''}>{products.filter((product) => product.stock <= product.minimumStock).length}</strong></div><div className="inventory-stat"><span>Movimentações</span><strong>{movements.length}</strong></div></section><div className="panel table-panel"><div className="table-toolbar"><div><strong>Produtos</strong><span>Preço e disponibilidade atualizados</span></div><button className="button-secondary" type="button"><span className="green-dot" /> Ativos <ChevronDown size={14} /></button></div><div className="table-wrap"><table className="data-table inventory-table"><thead><tr><th>Produto</th><th>Código</th><th>Categoria</th><th>Preço</th><th>Em estoque</th><th>Mínimo</th><th>Ações</th></tr></thead><tbody>{products.map((product, index) => <tr key={product.id}><td><div className="table-product"><span className={`tiny-product-art tile-${index % 5}`}><Package size={17} /></span><strong>{product.name}</strong></div></td><td className="muted-cell">{product.code}</td><td>{product.category}</td><td><strong>{money(product.priceCents)}</strong></td><td><span className={product.stock <= product.minimumStock ? 'stock-quantity low' : 'stock-quantity'}>{product.stock} un.</span></td><td>{product.minimumStock} un.</td><td><div className="row-buttons"><button type="button" aria-label={`Entrada de ${product.name}`} onClick={() => onStock(product, 'entry')}><Plus size={15} /></button><button type="button" aria-label={`Saída de ${product.name}`} onClick={() => onStock(product, 'adjustment')}><Minus size={15} /></button></div></td></tr>)}</tbody></table></div></div></>;
 }
 
-function CatalogPage({ products }: { products: Product[] }) {
-  return <><PageIntro eyebrow="VITRINE DIGITAL" title="Sua loja, pronta para compartilhar." description="Escolha produtos ativos para montar uma vitrine simples." action={<button className="button-primary" type="button" onClick={() => window.alert('A publicação de catálogos está planejada para a Fase 2.')}>Criar catálogo <ArrowRight size={16} /></button>} /><div className="catalog-layout"><div className="panel catalog-preview"><div className="catalog-cover"><span className="catalog-logo"><Store size={23} /></span><span className="catalog-brand">ATELIÊ TERRA</span><h3>Escolhas feitas<br />para durar.</h3><p>Peças especiais para o seu dia a dia.</p></div><div className="catalog-preview-heading"><strong>Novidades</strong><span>{products.length} produtos</span></div><div className="catalog-items">{products.slice(0, 4).map((product, index) => <article className="catalog-product" key={product.id}><div className={`catalog-art tile-${index % 5}`}><Package size={22} /></div><strong>{product.name}</strong><span>{money(product.priceCents)}</span></article>)}</div></div><div className="catalog-aside"><span className="section-kicker">CATÁLOGO DA LOJA</span><h2>Uma vitrine que acompanha seus produtos.</h2><p>Os produtos ativos e seus preços são usados para criar a prévia. A publicação online, os pedidos pelo catálogo e a geração de PDF entram na próxima fase.</p><div className="catalog-checklist"><span><Check size={16} /> {products.length} produtos ativos</span><span><Check size={16} /> Preços em tempo real nesta prévia</span><span><Check size={16} /> Layout adaptado para celular</span></div></div></div></>;
+function CatalogPage({ products, catalogs, storeName, onNew, onEdit, onDelete, onExport }: {
+  products: Product[];
+  catalogs: Catalog[];
+  storeName: string;
+  onNew: () => void;
+  onEdit: (catalog: Catalog) => void;
+  onDelete: (catalog: Catalog) => void;
+  onExport: (catalog: Catalog | null, mode: 'share' | 'download') => void;
+}) {
+  const canShare = canShareFiles();
+  const productById = new Map(products.map((product) => [product.id!, product]));
+  const exportButtons = (catalog: Catalog | null, disabled: boolean) => <>
+    {canShare && <button className="button-primary" type="button" disabled={disabled} onClick={() => onExport(catalog, 'share')}><Share2 size={14} /> Enviar</button>}
+    <button className={canShare ? 'button-secondary' : 'button-primary'} type="button" disabled={disabled} onClick={() => onExport(catalog, 'download')}><Download size={14} /> Baixar PDF</button>
+  </>;
+
+  return <>
+    <PageIntro eyebrow="VITRINE DIGITAL" title="Catálogos para enviar aos clientes." description="Monte catálogos com os produtos que quiser e envie o PDF por WhatsApp, e-mail ou impressão." action={<button className="button-primary" type="button" disabled={!products.length} onClick={onNew}><Plus size={16} /> Criar catálogo</button>} />
+    {!products.length ? <div className="panel"><EmptyState icon={Package} title="Nenhum produto ativo" text="Cadastre produtos em “Produtos e estoque” para montar catálogos." /></div> : <>
+      <div className="panel catalog-export-panel"><span className="catalog-export-icon"><FileText size={20} /></span><div><strong>Catálogo completo de {storeName}</strong><p>Todos os {products.length} produtos ativos, com foto e preço.</p></div><div className="catalog-actions">{exportButtons(null, false)}</div></div>
+      <div className="catalog-section-heading"><span className="section-kicker">CATÁLOGOS SALVOS</span><span>{catalogs.length}</span></div>
+      {catalogs.length ? <div className="catalog-grid">{catalogs.map((catalog) => {
+        const items = catalog.productIds.map((id) => productById.get(id)).filter((product): product is Product => Boolean(product));
+        return <article className="panel catalog-card" key={catalog.id}>
+          <div className="catalog-card-thumbs">{items.slice(0, 4).map((product) => product.imageDataUrl ? <img key={product.id} src={product.imageDataUrl} alt="" /> : <span key={product.id}><Package size={18} /></span>)}{!items.length && <span><Package size={18} /></span>}</div>
+          <div className="catalog-card-body"><strong>{catalog.name}</strong>{catalog.subtitle && <small>{catalog.subtitle}</small>}<span>{items.length} {items.length === 1 ? 'produto' : 'produtos'} · {catalog.showPrices ? 'com preços' : 'sem preços'} · {dateShort(catalog.updatedAt)}</span></div>
+          <div className="catalog-actions">{exportButtons(catalog, !items.length)}<button className="row-action" type="button" title="Editar" aria-label={`Editar ${catalog.name}`} onClick={() => onEdit(catalog)}><Pencil size={14} /></button><button className="row-action danger" type="button" title="Excluir" aria-label={`Excluir ${catalog.name}`} onClick={() => onDelete(catalog)}><Trash2 size={14} /></button></div>
+        </article>;
+      })}</div> : <div className="panel"><EmptyState icon={Store} title="Nenhum catálogo salvo" text="Toque em “Criar catálogo” para escolher os produtos de uma coleção, promoção ou cliente." /></div>}
+    </>}
+  </>;
+}
+
+function CatalogEditorModal({ catalog, products, onClose, onSave }: {
+  catalog: Catalog | null;
+  products: Product[];
+  onClose: () => void;
+  onSave: (data: { name: string; subtitle: string; showPrices: boolean; productIds: number[] }) => Promise<void>;
+}) {
+  const [name, setName] = useState(catalog?.name ?? '');
+  const [subtitle, setSubtitle] = useState(catalog?.subtitle ?? '');
+  const [showPrices, setShowPrices] = useState(catalog?.showPrices ?? true);
+  const [selected, setSelected] = useState<number[]>(catalog ? catalog.productIds.filter((id) => products.some((product) => product.id === id)) : []);
+  const [search, setSearch] = useState('');
+  const [busy, setBusy] = useState(false);
+  const term = search.trim().toLocaleLowerCase('pt-BR');
+  const visible = products.filter((product) => !term || `${product.name} ${product.code} ${product.category}`.toLocaleLowerCase('pt-BR').includes(term));
+  const allVisibleSelected = visible.length > 0 && visible.every((product) => selected.includes(product.id!));
+  const toggle = (id: number) => setSelected((current) => current.includes(id) ? current.filter((entry) => entry !== id) : [...current, id]);
+  const toggleVisible = () => setSelected((current) => allVisibleSelected
+    ? current.filter((id) => !visible.some((product) => product.id === id))
+    : [...current, ...visible.map((product) => product.id!).filter((id) => !current.includes(id))]);
+
+  return <ModalShell title={catalog ? 'Editar catálogo' : 'Novo catálogo'} onClose={onClose}>
+    <form className="form-stack catalog-editor" onSubmit={(event) => { event.preventDefault(); setBusy(true); void onSave({ name, subtitle, showPrices, productIds: selected }).finally(() => setBusy(false)); }}>
+      <label>Nome do catálogo<input value={name} onChange={(event) => setName(event.target.value)} placeholder="Ex.: Coleção de Natal" required autoFocus /></label>
+      <label>Subtítulo (opcional)<input value={subtitle} onChange={(event) => setSubtitle(event.target.value)} placeholder="Ex.: Peças em prata 925 · válido até 31/12" /></label>
+      <label className="catalog-toggle"><input type="checkbox" checked={showPrices} onChange={(event) => setShowPrices(event.target.checked)} /><span>Mostrar preços no PDF</span></label>
+      <div className="catalog-picker-toolbar"><span className="catalog-picker-search"><Search size={14} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar produto, código ou categoria" /></span><button className="button-secondary" type="button" onClick={toggleVisible} disabled={!visible.length}>{allVisibleSelected ? 'Desmarcar' : 'Marcar'} {term ? 'resultados' : 'todos'}</button></div>
+      <div className="catalog-picker" role="group" aria-label="Produtos do catálogo">{visible.length ? visible.map((product) => <label key={product.id} className={selected.includes(product.id!) ? 'catalog-pick selected' : 'catalog-pick'}><input type="checkbox" checked={selected.includes(product.id!)} onChange={() => toggle(product.id!)} />{product.imageDataUrl ? <img src={product.imageDataUrl} alt="" /> : <span className="catalog-pick-art"><Package size={16} /></span>}<span className="catalog-pick-text"><strong>{product.name}</strong><small>{product.code} · {product.category}</small></span><span className="catalog-pick-price">{money(product.priceCents)}</span></label>) : <p className="form-hint">Nenhum produto encontrado.</p>}</div>
+      <button className="button-primary full-button" type="submit" disabled={busy || !selected.length || !name.trim()}>{busy ? 'Salvando...' : `Salvar catálogo (${selected.length} ${selected.length === 1 ? 'produto' : 'produtos'})`}</button>
+    </form>
+  </ModalShell>;
+}
+
+function canShareFiles() {
+  try {
+    return typeof navigator !== 'undefined' && typeof navigator.canShare === 'function'
+      && navigator.canShare({ files: [new File([''], 'teste.pdf', { type: 'application/pdf' })] });
+  } catch {
+    return false;
+  }
+}
+
+/** jsPDF's built-in fonts only cover Latin-1; replace typographic characters that would print as garbage. */
+function pdfText(value: string) {
+  return value.replace(/[  ]/g, ' ').replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/[–—]/g, '-').replace(/…/g, '...').replace(/[^\x20-\xFF]/g, '');
+}
+
+function hexToRgb(hex: string): [number, number, number] {
+  const match = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!match) return [23, 76, 61];
+  const value = parseInt(match[1], 16);
+  return [(value >> 16) & 255, (value >> 8) & 255, value & 255];
+}
+
+function buildCatalogPdf({ storeName, city, title, subtitle, products, showPrices, color }: {
+  storeName: string; city?: string; title: string; subtitle?: string; products: Product[]; showPrices: boolean; color: string;
+}) {
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const [r, g, b] = hexToRgb(color);
+  const pageWidth = 210;
+  const pageHeight = 297;
+  const margin = 14;
+  const columns = 3;
+  const gap = 6;
+  const cardWidth = (pageWidth - margin * 2 - gap * (columns - 1)) / columns;
+  const imageHeight = 48;
+  const cardHeight = imageHeight + (showPrices ? 26 : 20);
+  const footerY = pageHeight - 10;
+  const generated = new Intl.DateTimeFormat('pt-BR').format(new Date());
+
+  const drawFooter = () => {
+    doc.setDrawColor(225, 230, 226);
+    doc.line(margin, footerY - 5, pageWidth - margin, footerY - 5);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    doc.setTextColor(130, 140, 134);
+    doc.text(pdfText(`${storeName} · catálogo gerado em ${generated}${showPrices ? ' · preços sujeitos a alteração' : ''}`), margin, footerY);
+    doc.text(`${doc.getNumberOfPages()}`, pageWidth - margin, footerY, { align: 'right' });
+  };
+
+  // Cover band
+  doc.setFillColor(r, g, b);
+  doc.rect(0, 0, pageWidth, 44, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(22);
+  doc.text(pdfText(storeName), margin, 18);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(12);
+  doc.text(pdfText(title), margin, 28);
+  doc.setFontSize(9);
+  const coverDetails = [subtitle, city].filter(Boolean).join(' · ');
+  if (coverDetails) doc.text(pdfText(coverDetails), margin, 36, { maxWidth: pageWidth - margin * 2 });
+
+  let y = 54;
+  let column = 0;
+  products.forEach((product) => {
+    if (y + cardHeight > footerY - 8) {
+      drawFooter();
+      doc.addPage();
+      y = 16;
+      column = 0;
+    }
+    const x = margin + column * (cardWidth + gap);
+    doc.setDrawColor(228, 233, 228);
+    doc.setFillColor(248, 249, 247);
+    doc.roundedRect(x, y, cardWidth, cardHeight, 2.5, 2.5, 'FD');
+
+    let drewImage = false;
+    if (product.imageDataUrl) {
+      try {
+        const props = doc.getImageProperties(product.imageDataUrl);
+        const scale = Math.min((cardWidth - 4) / props.width, (imageHeight - 4) / props.height);
+        const w = props.width * scale;
+        const h = props.height * scale;
+        doc.setFillColor(255, 255, 255);
+        doc.rect(x + 1, y + 1, cardWidth - 2, imageHeight - 1, 'F');
+        doc.addImage(product.imageDataUrl, props.fileType || 'JPEG', x + (cardWidth - w) / 2, y + 2 + (imageHeight - 4 - h) / 2, w, h, undefined, 'FAST');
+        drewImage = true;
+      } catch {
+        drewImage = false;
+      }
+    }
+    if (!drewImage) {
+      doc.setFillColor(232, 238, 233);
+      doc.rect(x + 1, y + 1, cardWidth - 2, imageHeight - 1, 'F');
+      doc.setTextColor(150, 165, 155);
+      doc.setFontSize(9);
+      doc.text('sem foto', x + cardWidth / 2, y + imageHeight / 2 + 1, { align: 'center' });
+    }
+
+    doc.setTextColor(35, 48, 41);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9);
+    const nameLines = (doc.splitTextToSize(pdfText(product.name), cardWidth - 6) as string[]).slice(0, 2);
+    doc.text(nameLines, x + 3, y + imageHeight + 5);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.setTextColor(125, 136, 129);
+    doc.text(pdfText(`Cód. ${product.code}`), x + 3, y + imageHeight + 14);
+    if (showPrices) {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(11);
+      doc.setTextColor(r, g, b);
+      doc.text(pdfText(money(product.priceCents)), x + 3, y + imageHeight + 21.5);
+    }
+
+    column += 1;
+    if (column === columns) {
+      column = 0;
+      y += cardHeight + gap;
+    }
+  });
+  drawFooter();
+  return doc;
 }
 
 function FinancePage({ sales }: { sales: Sale[] }) {
@@ -1161,18 +1456,21 @@ function ReportsPage({ sales, products, clientsCount }: { sales: Sale[]; product
   return <><PageIntro eyebrow="ANÁLISE DA LOJA" title="Os números que ajudam a decidir." description="Indicadores do histórico registrado neste dispositivo." action={<button className="button-secondary" type="button" onClick={() => window.print()}><Download size={16} /> Imprimir resumo</button>} /><section className="report-highlights"><div className="report-highlight"><span className="report-icon teal"><CircleDollarSign size={18} /></span><small>Faturamento registrado</small><strong>{money(gross)}</strong><span>{sales.length} vendas</span></div><div className="report-highlight"><span className="report-icon orange"><ShoppingBag size={18} /></span><small>Itens vendidos</small><strong>{sold}</strong><span>Unidades totais</span></div><div className="report-highlight"><span className="report-icon blue"><UsersRound size={18} /></span><small>Clientes cadastrados</small><strong>{clientsCount}</strong><span>Veja a lista de clientes</span></div></section><div className="report-grid"><div className="panel report-panel"><span className="section-kicker">DESTAQUE DO ESTOQUE</span><h3>Produto com maior saldo</h3>{best ? <div className="report-best"><span className="product-glyph"><Package size={19} /></span><strong>{best.name}</strong><span>{best.stock} unidades</span></div> : <p>Nenhum produto cadastrado.</p>}</div><div className="panel report-panel"><span className="section-kicker">PERÍODO ATUAL</span><h3>Visão do negócio</h3><p>Relatórios por período, lucro, curva ABC e exportação estarão disponíveis nas próximas fases.</p></div></div></>;
 }
 
-function SettingsPage({ onInstall, companyName, cloudMode }: { onInstall: () => void; companyName: string; cloudMode: boolean }) {
-  return <><PageIntro eyebrow="PREFERÊNCIAS" title="Ajuste a loja ao seu jeito." description="Informações básicas e opções deste dispositivo." /><div className="settings-layout"><div className="panel settings-panel"><div className="settings-heading"><span className="company-avatar large">{companyName.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><div><strong>{companyName}</strong><small>Empresa ativa</small></div><button className="button-secondary" type="button" onClick={() => window.alert('Edição dos dados da empresa estará disponível em uma próxima fase.')}>Editar</button></div><div className="settings-list"><div><span>Nome fantasia</span><strong>{companyName}</strong></div><div><span>Moeda</span><strong>Real brasileiro (BRL)</strong></div><div><span>Persistência dos dados</span><strong>{cloudMode ? 'Supabase PostgreSQL' : 'IndexedDB neste dispositivo'}</strong></div></div></div><div className="panel settings-install"><span className="install-illustration"><Smartphone size={25} /></span><div><strong>Leve o VendaFácil com você</strong><p>Instale o aplicativo no celular, tablet ou computador para abrir em uma janela própria.</p></div><button className="button-primary" type="button" onClick={onInstall}><Download size={16} /> Instalar aplicativo</button></div><div className="privacy-note"><Check size={16} /><span>{cloudMode ? 'Dados sincronizados com o banco da empresa. O acesso é validado no servidor por usuário e empresa.' : 'O banco de dados local não tem mensalidade e mantém os registros apenas neste navegador e dispositivo. Faça cópias de segurança antes de trocar de aparelho.'}</span></div></div></>;
+function SettingsPage({ onInstall, companyName, companyCity, cloudMode, onEdit }: { onInstall: () => void; companyName: string; companyCity?: string; cloudMode: boolean; onEdit?: () => void }) {
+  return <><PageIntro eyebrow="PREFERÊNCIAS" title="Ajuste a loja ao seu jeito." description="Informações básicas e opções deste dispositivo." /><div className="settings-layout"><div className="panel settings-panel"><div className="settings-heading"><span className="company-avatar large">{companyName.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><div><strong>{companyName}</strong><small>Empresa ativa</small></div>{onEdit && <button className="button-secondary" type="button" onClick={onEdit}><Pencil size={14} /> Editar</button>}</div><div className="settings-list"><div><span>Nome fantasia</span><strong>{companyName}</strong></div><div><span>Cidade / unidade</span><strong>{companyCity || 'Não informada'}</strong></div><div><span>Moeda</span><strong>Real brasileiro (BRL)</strong></div><div><span>Persistência dos dados</span><strong>{cloudMode ? 'Supabase PostgreSQL' : 'IndexedDB neste dispositivo'}</strong></div></div></div><div className="panel settings-install"><span className="install-illustration"><Smartphone size={25} /></span><div><strong>Leve o VendaFácil com você</strong><p>Instale o aplicativo no celular, tablet ou computador para abrir em uma janela própria.</p></div><button className="button-primary" type="button" onClick={onInstall}><Download size={16} /> Instalar aplicativo</button></div><div className="privacy-note"><Check size={16} /><span>{cloudMode ? 'Dados sincronizados com o banco da empresa. O acesso é validado no servidor por usuário e empresa.' : 'O banco de dados local não tem mensalidade e mantém os registros apenas neste navegador e dispositivo. Faça cópias de segurança antes de trocar de aparelho.'}</span></div></div></>;
 }
 
-function UserAccessSettings({ cloudMode, companies, users, memberships, currentUserId, onCreateCompany, onCreateUser, onUpdateStatus, onDeleteUser }: {
+function UserAccessSettings({ cloudMode, companies, users, memberships, currentUserId, onCreateCompany, onEditCompany, onToggleCompany, onCreateUser, onSaveUser, onUpdateStatus, onDeleteUser }: {
   cloudMode: boolean;
   companies: Company[];
   users: UserAccount[];
   memberships: CompanyMembership[];
   currentUserId: number | null;
   onCreateCompany: (name: string, city: string) => Promise<void>;
+  onEditCompany: (companyId: number) => void;
+  onToggleCompany: (companyId: number, active: boolean) => void;
   onCreateUser: (name: string, email: string, role: AccountRole, companyIds: number[]) => Promise<void>;
+  onSaveUser: (userId: number, name: string, role: AccountRole, companyIds: number[], approve: boolean) => Promise<boolean>;
   onUpdateStatus: (userId: number, status: AccountStatus) => Promise<void>;
   onDeleteUser: (userId: number) => Promise<void>;
 }) {
@@ -1182,23 +1480,75 @@ function UserAccessSettings({ cloudMode, companies, users, memberships, currentU
   const [userEmail, setUserEmail] = useState('');
   const [userRole, setUserRole] = useState<AccountRole>('seller');
   const [selectedCompanies, setSelectedCompanies] = useState<number[]>([]);
-  const roleLabels: Record<AccountRole, string> = {
-    'general-admin': 'Administrador geral',
-    'company-admin': 'Administrador da empresa',
-    manager: 'Gerente',
-    seller: 'Vendedor',
-    stock: 'Estoquista',
-    finance: 'Financeiro',
-  };
+  const [editing, setEditing] = useState<{ user: UserAccount; approve: boolean } | null>(null);
   const statusLabels: Record<AccountStatus, string> = { pending: 'Aguardando aprovação', active: 'Acesso permitido', disabled: 'Acesso desabilitado' };
+  const userCompanyIds = (userId: number) => memberships.filter((membership) => membership.userId === userId).map((membership) => membership.companyId);
+  const pendingUsers = users.filter((user) => user.status === 'pending');
+  const sortedUsers = users.slice().sort((a, b) => (a.status === 'pending' ? 0 : 1) - (b.status === 'pending' ? 0 : 1) || a.name.localeCompare(b.name));
+  const signupLink = window.location.origin;
 
   return <section className="user-access-section">
-    <PageIntro eyebrow="ACESSO E EQUIPE" title="Usuários e empresas" description="Vincule cada conta às empresas que poderá acessar e gerencie a situação do acesso." />
-    <div className={cloudMode ? 'access-demo-notice cloud-connected' : 'access-demo-notice'}>{cloudMode ? <Check size={16} /> : <TriangleAlert size={16} />}<span>{cloudMode ? 'Conectado ao Supabase com regras de acesso no banco. Novos usuários devem solicitar uma conta e confirmar o e-mail antes da aprovação.' : 'Modo local de demonstração: estes vínculos não substituem autenticação. Para controlar logins reais e sincronizar acessos entre dispositivos, conecte um backend.'}</span></div>
-    <div className="panel company-management-panel"><div className="panel-heading"><div><span className="section-kicker">EMPRESAS</span><h3>Empresas cadastradas</h3></div><span className="company-count">{companies.length}</span></div><div className="company-list">{companies.map((company) => <div className="company-list-row" key={company.id}><span className="company-menu-avatar">{company.name.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><span><strong>{company.name}</strong><small>{company.city ?? 'Localidade não informada'}</small></span><span className="company-member-count">{memberships.filter((membership) => membership.companyId === company.id).length} acessos</span></div>)}</div><form className="company-create-form" onSubmit={(event) => { event.preventDefault(); void onCreateCompany(companyName, companyCity).then(() => { setCompanyName(''); setCompanyCity(''); }); }}><label>Nome da empresa<input value={companyName} onChange={(event) => setCompanyName(event.target.value)} placeholder="Ex.: Loja Centro" required /></label><label>Cidade / unidade<input value={companyCity} onChange={(event) => setCompanyCity(event.target.value)} placeholder="Ex.: Campinas, SP" /></label><button className="button-secondary" type="submit"><Plus size={15} /> Adicionar empresa</button></form></div>
-    <div className="panel user-management-panel"><div className="panel-heading"><div><span className="section-kicker">USUÁRIOS</span><h3>{cloudMode ? 'Aprovar solicitação' : 'Adicionar acesso'}</h3></div><UsersRound size={18} /></div>{cloudMode && <p className="form-hint">A pessoa precisa criar a conta e confirmar o e-mail primeiro; depois informe aqui o mesmo e-mail e escolha as empresas.</p>}<form className="user-create-form" onSubmit={(event) => { event.preventDefault(); void onCreateUser(userName, userEmail, userRole, selectedCompanies).then(() => { setUserName(''); setUserEmail(''); setSelectedCompanies([]); }); }}><div className="user-create-fields"><label>{cloudMode ? 'Nome da conta' : 'Nome completo'}<input value={userName} onChange={(event) => setUserName(event.target.value)} placeholder="Nome da pessoa" required /></label><label>E-mail<input type="email" value={userEmail} onChange={(event) => setUserEmail(event.target.value)} placeholder="pessoa@empresa.com" required /></label><label>Perfil<select value={userRole} onChange={(event) => setUserRole(event.target.value as AccountRole)}>{Object.entries(roleLabels).map(([role, label]) => <option key={role} value={role}>{label}</option>)}</select></label></div><fieldset className="company-access-fieldset"><legend>Empresas que poderá acessar</legend>{companies.length ? companies.map((company) => <label key={company.id}><input type="checkbox" checked={selectedCompanies.includes(company.id!)} onChange={(event) => setSelectedCompanies((current) => event.target.checked ? [...current, company.id!] : current.filter((id) => id !== company.id))} /><span>{company.name}</span></label>) : <span className="form-hint">Cadastre uma empresa para continuar.</span>}</fieldset><button className="button-primary" type="submit" disabled={!companies.length}><UserPlus size={15} /> {cloudMode ? 'Aprovar e vincular' : 'Criar como pendente'}</button></form></div>
-    <div className="panel table-panel access-users-table"><div className="table-toolbar"><div><strong>Acessos cadastrados</strong><span>Novos usuários aguardam aprovação do administrador.</span></div></div>{users.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>Usuário</th><th>Perfil</th><th>Empresas autorizadas</th><th>Situação</th><th>Ações</th></tr></thead><tbody>{users.map((user) => { const userCompanies = memberships.filter((membership) => membership.userId === user.id).map((membership) => companies.find((company) => company.id === membership.companyId)?.name).filter((name): name is string => Boolean(name)); return <tr key={user.id}><td><div className="user-cell"><strong>{user.name}</strong><small>{user.email}</small></div></td><td>{roleLabels[user.role]}</td><td><div className="company-tags">{userCompanies.length ? userCompanies.map((name) => <span key={name}>{name}</span>) : <span className="muted-cell">Sem empresas</span>}</div></td><td><span className={`access-status ${user.status}`}><i />{statusLabels[user.status]}</span></td><td><div className="access-actions">{user.status === 'active' ? <button className="button-secondary" type="button" onClick={() => void onUpdateStatus(user.id!, 'disabled')}>Desabilitar</button> : <button className="button-primary" type="button" onClick={() => void onUpdateStatus(user.id!, 'active')}>{user.status === 'pending' ? 'Permitir acesso' : 'Reativar'}</button>}{user.id !== currentUserId && <button className="delete-user-button" type="button" onClick={() => void onDeleteUser(user.id!)}>Excluir</button>}</div></td></tr>; })}</tbody></table></div> : <EmptyState icon={UsersRound} title="Nenhum usuário cadastrado" text="Adicione usuários para configurar acessos por empresa." />}</div>
+    <PageIntro eyebrow="ACESSO E EQUIPE" title="Usuários e empresas" description="Cadastre empresas, aprove pessoas, escolha o perfil e as empresas que cada uma pode acessar." />
+    <div className={cloudMode ? 'access-demo-notice cloud-connected' : 'access-demo-notice'}>{cloudMode ? <Check size={16} /> : <TriangleAlert size={16} />}<span>{cloudMode ? <>Para incluir alguém, envie o endereço <strong>{signupLink}</strong> e peça para tocar em “Primeiro acesso? Solicitar conta”. A pessoa aparece aqui como pendente para você aprovar.</> : 'Modo local de demonstração: estes vínculos não substituem autenticação.'}</span></div>
+
+    {pendingUsers.length > 0 && <div className="panel pending-access-panel"><div className="panel-heading"><div><span className="section-kicker">PEDIDOS DE ACESSO</span><h3>{pendingUsers.length === 1 ? '1 pessoa aguardando aprovação' : `${pendingUsers.length} pessoas aguardando aprovação`}</h3></div><Clock3 size={18} /></div><div className="pending-access-list">{pendingUsers.map((user) => <div className="pending-access-row" key={user.id}><span><strong>{user.name}</strong><small>{user.email}</small></span><button className="button-primary" type="button" onClick={() => setEditing({ user, approve: true })}><Check size={14} /> Aprovar</button><button className="delete-user-button" type="button" onClick={() => void onUpdateStatus(user.id!, 'disabled')}>Recusar</button></div>)}</div></div>}
+
+    <div className="panel company-management-panel"><div className="panel-heading"><div><span className="section-kicker">EMPRESAS</span><h3>Empresas cadastradas</h3></div><span className="company-count">{companies.length}</span></div>
+      <div className="company-list">{companies.map((company) => { const active = company.active !== false; return <div className={active ? 'company-list-row' : 'company-list-row disabled'} key={company.id}><span className="company-menu-avatar">{company.name.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><span><strong>{company.name}</strong><small>{company.city ?? 'Localidade não informada'} · {memberships.filter((membership) => membership.companyId === company.id).length} acessos</small></span><span className={`company-status ${active ? 'active' : 'disabled'}`}>{active ? 'Ativa' : 'Desabilitada'}</span><span className="company-row-actions"><button className="row-action" type="button" aria-label={`Editar ${company.name}`} title="Editar" onClick={() => onEditCompany(company.id!)}><Pencil size={14} /></button><button className="button-secondary" type="button" onClick={() => onToggleCompany(company.id!, !active)}>{active ? 'Desabilitar' : 'Reativar'}</button></span></div>; })}</div>
+      <form className="company-create-form" onSubmit={(event) => { event.preventDefault(); void onCreateCompany(companyName, companyCity).then(() => { setCompanyName(''); setCompanyCity(''); }); }}><label>Nome da empresa<input value={companyName} onChange={(event) => setCompanyName(event.target.value)} placeholder="Ex.: Loja Centro" required /></label><label>Cidade / unidade<input value={companyCity} onChange={(event) => setCompanyCity(event.target.value)} placeholder="Ex.: Campinas, SP" /></label><button className="button-secondary" type="submit"><Plus size={15} /> Adicionar empresa</button></form>
+    </div>
+
+    {!cloudMode && <div className="panel user-management-panel"><div className="panel-heading"><div><span className="section-kicker">USUÁRIOS</span><h3>Adicionar acesso</h3></div><UsersRound size={18} /></div><form className="user-create-form" onSubmit={(event) => { event.preventDefault(); void onCreateUser(userName, userEmail, userRole, selectedCompanies).then(() => { setUserName(''); setUserEmail(''); setSelectedCompanies([]); }); }}><div className="user-create-fields"><label>Nome completo<input value={userName} onChange={(event) => setUserName(event.target.value)} placeholder="Nome da pessoa" required /></label><label>E-mail<input type="email" value={userEmail} onChange={(event) => setUserEmail(event.target.value)} placeholder="pessoa@empresa.com" required /></label><label>Perfil<select value={userRole} onChange={(event) => setUserRole(event.target.value as AccountRole)}>{Object.entries(roleLabels).map(([role, label]) => <option key={role} value={role}>{label}</option>)}</select></label></div><CompanyCheckboxes companies={companies} selected={selectedCompanies} onChange={setSelectedCompanies} /><button className="button-primary" type="submit" disabled={!companies.length}><UserPlus size={15} /> Criar como pendente</button></form></div>}
+
+    <div className="panel table-panel access-users-table"><div className="table-toolbar"><div><strong>Pessoas com acesso</strong><span>Edite o perfil e as empresas, desabilite ou reative o acesso.</span></div></div>{users.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>Usuário</th><th>Perfil</th><th>Empresas autorizadas</th><th>Situação</th><th>Ações</th></tr></thead><tbody>{sortedUsers.map((user) => { const isSelf = user.id === currentUserId; const userCompanies = userCompanyIds(user.id!).map((id) => companies.find((company) => company.id === id)?.name).filter((name): name is string => Boolean(name)); return <tr key={user.id}><td><div className="user-cell"><strong>{user.name}{isSelf ? ' (você)' : ''}</strong><small>{user.email}</small></div></td><td>{roleLabels[user.role]}</td><td><div className="company-tags">{userCompanies.length ? userCompanies.map((name) => <span key={name}>{name}</span>) : <span className="muted-cell">Sem empresas</span>}</div></td><td><span className={`access-status ${user.status}`}><i />{statusLabels[user.status]}</span></td><td><div className="access-actions">
+      {user.status === 'pending'
+        ? <button className="button-primary" type="button" onClick={() => setEditing({ user, approve: true })}>Aprovar</button>
+        : <button className="button-secondary" type="button" onClick={() => setEditing({ user, approve: false })}><Pencil size={12} /> Editar</button>}
+      {!isSelf && user.status === 'active' && <button className="button-secondary" type="button" onClick={() => void onUpdateStatus(user.id!, 'disabled')}>Desabilitar</button>}
+      {!isSelf && user.status === 'disabled' && <button className="button-primary" type="button" onClick={() => void onUpdateStatus(user.id!, 'active')}>Reativar</button>}
+      {!isSelf && <button className="delete-user-button" type="button" onClick={() => void onDeleteUser(user.id!)}>Excluir</button>}
+    </div></td></tr>; })}</tbody></table></div> : <EmptyState icon={UsersRound} title="Nenhum usuário cadastrado" text="As pessoas que solicitarem acesso aparecerão aqui." />}</div>
+
+    {editing && <UserEditModal user={editing.user} approve={editing.approve} companies={companies} initialCompanyIds={userCompanyIds(editing.user.id!)} isSelf={editing.user.id === currentUserId} onClose={() => setEditing(null)} onSave={async (name, role, companyIds) => { if (await onSaveUser(editing.user.id!, name, role, companyIds, editing.approve)) setEditing(null); }} />}
   </section>;
+}
+
+function CompanyCheckboxes({ companies, selected, onChange }: { companies: Company[]; selected: number[]; onChange: (ids: number[]) => void }) {
+  return <fieldset className="company-access-fieldset"><legend>Empresas que poderá acessar</legend>{companies.length ? companies.map((company) => <label key={company.id}><input type="checkbox" checked={selected.includes(company.id!)} onChange={(event) => onChange(event.target.checked ? [...selected, company.id!] : selected.filter((id) => id !== company.id))} /><span>{company.name}{company.active === false ? ' (desabilitada)' : ''}</span></label>) : <span className="form-hint">Cadastre uma empresa para continuar.</span>}</fieldset>;
+}
+
+function UserEditModal({ user, approve, companies, initialCompanyIds, isSelf, onClose, onSave }: {
+  user: UserAccount; approve: boolean; companies: Company[]; initialCompanyIds: number[]; isSelf: boolean; onClose: () => void; onSave: (name: string, role: AccountRole, companyIds: number[]) => Promise<void>;
+}) {
+  const activeCompanies = companies.filter((company) => company.active !== false);
+  const [name, setName] = useState(user.name === user.email ? '' : user.name);
+  const [role, setRole] = useState<AccountRole>(approve && user.role !== 'general-admin' ? 'seller' : user.role);
+  const [selected, setSelected] = useState<number[]>(initialCompanyIds.length ? initialCompanyIds : activeCompanies.length === 1 ? [activeCompanies[0].id!] : []);
+  const [busy, setBusy] = useState(false);
+  return <ModalShell title={approve ? 'Aprovar acesso' : 'Editar usuário'} onClose={onClose}>
+    <form className="form-stack" onSubmit={(event) => { event.preventDefault(); setBusy(true); void onSave(name || user.name, role, selected).finally(() => setBusy(false)); }}>
+      <p className="form-hint">{user.email}</p>
+      <label>Nome<input value={name} onChange={(event) => setName(event.target.value)} placeholder={user.name} /></label>
+      <label>Perfil<select className="form-select" value={role} disabled={isSelf} onChange={(event) => setRole(event.target.value as AccountRole)}>{Object.entries(roleLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+      <p className="form-hint">{roleDescriptions[role]}</p>
+      <CompanyCheckboxes companies={companies} selected={selected} onChange={setSelected} />
+      <button className="button-primary full-button" type="submit" disabled={busy || !selected.length}>{busy ? 'Salvando...' : approve ? 'Aprovar e liberar acesso' : 'Salvar alterações'}</button>
+    </form>
+  </ModalShell>;
+}
+
+function CompanyEditModal({ company, onClose, onSave }: { company: Company; onClose: () => void; onSave: (name: string, city: string) => Promise<void> }) {
+  const [name, setName] = useState(company.name);
+  const [city, setCity] = useState(company.city ?? '');
+  const [busy, setBusy] = useState(false);
+  return <ModalShell title="Editar empresa" onClose={onClose}>
+    <form className="form-stack" onSubmit={(event) => { event.preventDefault(); setBusy(true); void onSave(name, city).finally(() => setBusy(false)); }}>
+      <label>Nome da empresa<input value={name} onChange={(event) => setName(event.target.value)} required autoFocus /></label>
+      <label>Cidade / unidade<input value={city} onChange={(event) => setCity(event.target.value)} placeholder="Ex.: Campinas, SP" /></label>
+      <p className="form-hint">O nome e a cidade aparecem no topo dos orçamentos e catálogos em PDF.</p>
+      <button className="button-primary full-button" type="submit" disabled={busy}>{busy ? 'Salvando...' : 'Salvar'}</button>
+    </form>
+  </ModalShell>;
 }
 
 function FullScreenMessage({ title, text }: { title: string; text: string }) {
@@ -1254,10 +1604,6 @@ function ClientHistory({ client, sales }: { client: Client; sales: Sale[] }) {
 
 function ProductPricingEditor({ products, onEdit }: { products: Product[]; onEdit: (product: Product) => void }) {
   return <div className="panel pricing-editor-panel"><div className="panel-heading"><div><span className="section-kicker">CADASTRO DE PRODUTOS</span><h3>Preços e edição</h3></div></div><div className="table-wrap"><table className="data-table"><thead><tr><th>Produto</th><th>Preço de compra</th><th>Preço de venda</th><th>Margem bruta</th><th></th></tr></thead><tbody>{products.map((product) => <tr key={product.id}><td><div className="table-product">{product.imageDataUrl ? <img className="tiny-product-art" src={product.imageDataUrl} alt="" /> : <span className="tiny-product-art"><Package size={16} /></span>}<strong>{product.name}</strong></div></td><td>{money(product.costCents ?? 0)}</td><td><strong>{money(product.priceCents)}</strong></td><td>{product.priceCents ? `${Math.round(((product.priceCents - (product.costCents ?? 0)) / product.priceCents) * 100)}%` : '—'}</td><td><button className="row-action" type="button" aria-label={`Editar ${product.name}`} onClick={() => onEdit(product)}><Pencil size={14} /></button></td></tr>)}</tbody></table></div></div>;
-}
-
-function CatalogExportPanel({ products, onExport }: { products: Product[]; onExport: () => void }) {
-  return <div className="panel catalog-export-panel"><span className="catalog-export-icon"><FileText size={20} /></span><div><strong>Enviar catálogo ao cliente</strong><p>Baixe a lista de produtos e preços em PDF para compartilhar por WhatsApp, e-mail ou impressão.</p></div><button className="button-primary" type="button" disabled={!products.length} onClick={onExport}><Download size={15} /> Exportar catálogo PDF</button></div>;
 }
 
 function ReceivablesPanel({ receivables }: { receivables: Receivable[] }) {

@@ -88,11 +88,23 @@ export interface StockMovement {
   reason: string;
 }
 
+export interface Catalog {
+  id?: number;
+  companyId: number;
+  name: string;
+  subtitle?: string;
+  productIds: number[];
+  showPrices: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface Company {
   id?: number;
   remoteId?: string;
   name: string;
   city?: string;
+  active?: boolean;
   createdAt: string;
 }
 
@@ -122,6 +134,7 @@ class SalesDatabase extends Dexie {
   movements!: Table<StockMovement, number>;
   receivables!: Table<Receivable, number>;
   budgets!: Table<Budget, number>;
+  catalogs!: Table<Catalog, number>;
   companies!: Table<Company, number>;
   userAccounts!: Table<UserAccount, number>;
   memberships!: Table<CompanyMembership, [number, number]>;
@@ -174,6 +187,9 @@ class SalesDatabase extends Dexie {
       companies: '++id, remoteId, name',
       userAccounts: '++id, remoteId, email, role, status',
       memberships: '&[userId+companyId], userId, companyId, remoteUserId',
+    });
+    this.version(5).stores({
+      catalogs: '++id, companyId, name',
     });
   }
 }
