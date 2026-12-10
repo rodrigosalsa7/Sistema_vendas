@@ -1,0 +1,881 @@
+import { useEffect, useState, type FormEvent } from 'react';
+import {
+  ArrowRight,
+  ArrowUpRight,
+  BarChart3,
+  Bell,
+  CalendarDays,
+  Check,
+  ChevronDown,
+  CircleDollarSign,
+  Clock3,
+  CreditCard,
+  Download,
+  FileText,
+  Gift,
+  History,
+  ImagePlus,
+  LayoutDashboard,
+  MoreHorizontal,
+  Moon,
+  Minus,
+  Package,
+  Pencil,
+  Palette,
+  Plus,
+  Search,
+  Settings,
+  ShoppingBag,
+  ShoppingCart,
+  Sun,
+  Smartphone,
+  Store,
+  Truck,
+  TriangleAlert,
+  UserPlus,
+  UsersRound,
+  WalletCards,
+  X,
+} from 'lucide-react';
+import { jsPDF } from 'jspdf';
+import { db, seedDatabase, type AccountRole, type AccountStatus, type Budget, type Client, type Company, type CompanyMembership, type Product, type Receivable, type Sale, type StockMovement, type UserAccount } from './db';
+
+type View = 'home' | 'sales' | 'clients' | 'inventory' | 'catalog' | 'finance' | 'reports' | 'settings';
+type Modal = 'product' | 'client' | 'stock' | 'history' | null;
+type CartLine = { productId: number; quantity: number; isGift: boolean };
+type InstallPromptEvent = Event & {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
+};
+
+const navigation: { id: View; label: string; icon: typeof LayoutDashboard }[] = [
+  { id: 'home', label: 'Início', icon: LayoutDashboard },
+  { id: 'sales', label: 'Vendas', icon: ShoppingCart },
+  { id: 'clients', label: 'Clientes', icon: UsersRound },
+  { id: 'inventory', label: 'Produtos e estoque', icon: Package },
+  { id: 'catalog', label: 'Catálogo', icon: Store },
+  { id: 'finance', label: 'Financeiro', icon: WalletCards },
+  { id: 'reports', label: 'Relatórios', icon: BarChart3 },
+  { id: 'settings', label: 'Configurações', icon: Settings },
+];
+
+const money = (cents: number) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(cents / 100);
+const dateShort = (value: string) => new Intl.DateTimeFormat('pt-BR', { day: '2-digit', month: 'short' }).format(new Date(value));
+const dateLong = (value: string) => new Intl.DateTimeFormat('pt-BR', { day: '2-digit', month: 'long', year: 'numeric' }).format(new Date(value));
+const todayLabel = new Intl.DateTimeFormat('pt-BR', { weekday: 'long', day: 'numeric', month: 'long' }).format(new Date());
+const companyInfo = { name: 'Ateliê Terra', phone: '(11) 99999-0000', email: 'contato@atelieterra.com', address: 'São Paulo, SP' };
+
+function App() {
+  const [view, setView] = useState<View>('home');
+  const [products, setProducts] = useState<Product[]>([]);
+  const [clients, setClients] = useState<Client[]>([]);
+  const [sales, setSales] = useState<Sale[]>([]);
+  const [receivables, setReceivables] = useState<Receivable[]>([]);
+  const [budgets, setBudgets] = useState<Budget[]>([]);
+  const [movements, setMovements] = useState<StockMovement[]>([]);
+  const [companies, setCompanies] = useState<Company[]>([]);
+  const [userAccounts, setUserAccounts] = useState<UserAccount[]>([]);
+  const [memberships, setMemberships] = useState<CompanyMembership[]>([]);
+  const [activeCompanyId, setActiveCompanyId] = useState<number | null>(null);
+  const [demoAdminId, setDemoAdminId] = useState<number | null>(null);
+  const [companyMenuOpen, setCompanyMenuOpen] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [modal, setModal] = useState<Modal>(null);
+  const [editProduct, setEditProduct] = useState<Product | null>(null);
+  const [productPhoto, setProductPhoto] = useState('');
+  const [stockProduct, setStockProduct] = useState<Product | null>(null);
+  const [stockMode, setStockMode] = useState<'entry' | 'adjustment'>('entry');
+  const [query, setQuery] = useState('');
+  const [cart, setCart] = useState<CartLine[]>([]);
+  const [clientSearch, setClientSearch] = useState('');
+  const [selectedClient, setSelectedClient] = useState<Client | null>(null);
+  const [payment, setPayment] = useState('Pix');
+  const [installmentCount, setInstallmentCount] = useState(1);
+  const [discountMode, setDiscountMode] = useState<'amount' | 'percent'>('amount');
+  const [discountValue, setDiscountValue] = useState('');
+  const [freightEnabled, setFreightEnabled] = useState(false);
+  const [freightCents, setFreightCents] = useState(0);
+  const [freightCourtesy, setFreightCourtesy] = useState(false);
+  const [selectedHistoryClient, setSelectedHistoryClient] = useState<Client | null>(null);
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => localStorage.getItem('vf-theme') === 'dark' ? 'dark' : 'light');
+  const [companyColor, setCompanyColor] = useState(() => localStorage.getItem('vf-company-color') ?? '#64748b');
+  const [promotionDays, setPromotionDays] = useState(() => Number(localStorage.getItem('vf-promotion-days') ?? 30));
+  const [filterSales, setFilterSales] = useState(false);
+  const [salesStart, setSalesStart] = useState('');
+  const [salesEnd, setSalesEnd] = useState('');
+  const [promotionStart, setPromotionStart] = useState(() => localStorage.getItem('vf-promotion-start') ?? '');
+  const [promotionEnd, setPromotionEnd] = useState(() => localStorage.getItem('vf-promotion-end') ?? '');
+  const [toast, setToast] = useState('');
+  const [installEvent, setInstallEvent] = useState<InstallPromptEvent | null>(null);
+  const [showInstallHelp, setShowInstallHelp] = useState(false);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+
+  const refresh = async (companyId = activeCompanyId) => {
+    if (!companyId) return;
+    const [nextProducts, nextClients, nextSales, nextReceivables, nextBudgets, nextMovements, nextCompanies, nextAccounts, nextMemberships] = await Promise.all([
+      db.products.where('companyId').equals(companyId).toArray(),
+      db.clients.where('companyId').equals(companyId).toArray(),
+      db.sales.where('companyId').equals(companyId).toArray().then((items) => items.sort((a, b) => b.createdAt.localeCompare(a.createdAt))),
+      db.receivables.where('companyId').equals(companyId).toArray().then((items) => items.sort((a, b) => a.dueDate.localeCompare(b.dueDate))),
+      db.budgets.where('companyId').equals(companyId).toArray().then((items) => items.sort((a, b) => b.createdAt.localeCompare(a.createdAt))),
+      db.movements.where('companyId').equals(companyId).toArray().then((items) => items.sort((a, b) => b.createdAt.localeCompare(a.createdAt))),
+      db.companies.orderBy('name').toArray(),
+      db.userAccounts.toArray(),
+      db.memberships.toArray(),
+    ]);
+    setProducts(nextProducts);
+    setClients(nextClients);
+    setSales(nextSales);
+    setReceivables(nextReceivables);
+    setBudgets(nextBudgets);
+    setMovements(nextMovements);
+    setCompanies(nextCompanies);
+    setUserAccounts(nextAccounts);
+    setMemberships(nextMemberships);
+    setLoading(false);
+  };
+
+  useEffect(() => {
+    void seedDatabase().then(async ({ companyId, adminId }) => {
+      const allMemberships = await db.memberships.toArray();
+      const savedCompanyId = Number(localStorage.getItem('vf-active-company'));
+      const savedCompanyIsAllowed = allMemberships.some((membership) => membership.userId === adminId && membership.companyId === savedCompanyId);
+      const selectedCompanyId = savedCompanyIsAllowed ? savedCompanyId : companyId;
+      setDemoAdminId(adminId);
+      setActiveCompanyId(selectedCompanyId);
+      localStorage.setItem('vf-active-company', String(selectedCompanyId));
+      await refresh(selectedCompanyId);
+    });
+    const captureInstall = (event: Event) => {
+      event.preventDefault();
+      setInstallEvent(event as InstallPromptEvent);
+    };
+    window.addEventListener('beforeinstallprompt', captureInstall);
+    return () => window.removeEventListener('beforeinstallprompt', captureInstall);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.style.setProperty('--brand', companyColor);
+    localStorage.setItem('vf-theme', theme);
+    localStorage.setItem('vf-company-color', companyColor);
+    localStorage.setItem('vf-promotion-days', String(promotionDays));
+    localStorage.setItem('vf-promotion-start', promotionStart);
+    localStorage.setItem('vf-promotion-end', promotionEnd);
+  }, [theme, companyColor, promotionDays, promotionStart, promotionEnd]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(''), 3200);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const pageTitle = navigation.find((item) => item.id === view)?.label ?? 'Início';
+  const activeCompany = companies.find((company) => company.id === activeCompanyId);
+  const accessibleCompanies = companies.filter((company) => memberships.some((membership) => membership.userId === demoAdminId && membership.companyId === company.id));
+  const activeProducts = products.filter((product) => product.active);
+  const lowStock = activeProducts.filter((product) => product.stock <= product.minimumStock);
+  const cartTotal = cart.reduce((total, item) => {
+    const product = products.find((entry) => entry.id === item.productId);
+    return total + (item.isGift ? 0 : (product?.priceCents ?? 0) * item.quantity);
+  }, 0);
+  const enteredDiscount = Math.max(0, Number(discountValue.replace(',', '.')) || 0);
+  const discountCents = Math.min(cartTotal, discountMode === 'percent'
+    ? Math.round(cartTotal * Math.min(100, enteredDiscount) / 100)
+    : Math.round(enteredDiscount * 100));
+  const payableFreight = freightEnabled && !freightCourtesy ? freightCents : 0;
+  const orderTotal = cartTotal - discountCents + payableFreight;
+  const clientSales = selectedHistoryClient ? sales.filter((sale) => sale.clientId === selectedHistoryClient.id || (!sale.clientId && sale.clientName === selectedHistoryClient.name)) : [];
+  const todaySales = sales.filter((sale) => new Date(sale.createdAt).toDateString() === new Date().toDateString());
+  const todayTotal = todaySales.reduce((total, sale) => total + sale.totalCents, 0);
+  const notify = (message: string) => setToast(message);
+
+  const changeCompany = async (companyId: number) => {
+    if (!accessibleCompanies.some((company) => company.id === companyId)) return notify('Este usuário não tem acesso à empresa selecionada.');
+    setActiveCompanyId(companyId);
+    setCompanyMenuOpen(false);
+    setCart([]);
+    localStorage.setItem('vf-active-company', String(companyId));
+    await refresh(companyId);
+    notify(`Empresa alterada para ${companies.find((company) => company.id === companyId)?.name ?? 'empresa'}.`);
+  };
+
+  const createCompany = async (name: string, city: string) => {
+    const companyName = name.trim();
+    if (!companyName) return notify('Informe o nome da empresa.');
+    const companyId = await db.companies.add({ name: companyName, city: city.trim() || undefined, createdAt: new Date().toISOString() });
+    if (demoAdminId) await db.memberships.put({ userId: demoAdminId, companyId });
+    setActiveCompanyId(companyId);
+    setCompanyMenuOpen(false);
+    localStorage.setItem('vf-active-company', String(companyId));
+    await refresh(companyId);
+    notify(`Empresa ${companyName} criada e vinculada ao administrador geral.`);
+  };
+
+  const createUserAccount = async (name: string, email: string, role: AccountRole, companyIds: number[]) => {
+    const normalizedEmail = email.trim().toLocaleLowerCase('pt-BR');
+    if (!name.trim() || !normalizedEmail || !companyIds.length) return notify('Informe nome, e-mail e ao menos uma empresa.');
+    if (await db.userAccounts.where('email').equals(normalizedEmail).first()) return notify('Já existe um usuário com esse e-mail.');
+    await db.transaction('rw', db.userAccounts, db.memberships, async () => {
+      const userId = await db.userAccounts.add({ name: name.trim(), email: normalizedEmail, role, status: 'pending', createdAt: new Date().toISOString() });
+      await db.memberships.bulkPut(companyIds.map((companyId) => ({ userId, companyId })));
+    });
+    await refresh();
+    notify('Usuário adicionado como pendente de aprovação.');
+  };
+
+  const updateUserStatus = async (userId: number, status: AccountStatus) => {
+    await db.userAccounts.update(userId, { status });
+    await refresh();
+    notify(status === 'active' ? 'Acesso permitido.' : 'Acesso desabilitado.');
+  };
+
+  const deleteUserAccount = async (userId: number) => {
+    if (userId === demoAdminId) return notify('Não é possível excluir o usuário da sessão atual.');
+    const account = userAccounts.find((user) => user.id === userId);
+    if (!account || !window.confirm(`Excluir o acesso de ${account.name}?`)) return;
+    await db.transaction('rw', db.userAccounts, db.memberships, async () => {
+      await db.memberships.where('userId').equals(userId).delete();
+      await db.userAccounts.delete(userId);
+    });
+    await refresh();
+    notify('Usuário excluído.');
+  };
+
+  const addToCart = (product: Product) => {
+    if (!product.id) return;
+    setCart((current) => {
+      const existing = current.find((item) => item.productId === product.id && !item.isGift);
+      if (existing) return current.map((item) => item.productId === product.id && !item.isGift ? { ...item, quantity: item.quantity + 1 } : item);
+      return [...current, { productId: product.id!, quantity: 1, isGift: false }];
+    });
+  };
+
+  const addGift = (product: Product) => {
+    if (!product.id) return;
+    setCart((current) => {
+      const existing = current.find((item) => item.productId === product.id && item.isGift);
+      if (existing) return current.map((item) => item === existing ? { ...item, quantity: item.quantity + 1 } : item);
+      return [...current, { productId: product.id!, quantity: 1, isGift: true }];
+    });
+  };
+
+  const adjustCart = (productId: number, amount: number) => {
+    setCart((current) => current
+      .map((item) => item.productId === productId && !item.isGift ? { ...item, quantity: item.quantity + amount } : item)
+      .filter((item) => item.quantity > 0));
+  };
+
+  const adjustGiftCart = (productId: number, amount: number) => {
+    setCart((current) => current
+      .map((item) => item.productId === productId && item.isGift ? { ...item, quantity: item.quantity + amount } : item)
+      .filter((item) => item.quantity > 0));
+  };
+
+  const openProductForm = (product: Product | null = null) => {
+    setEditProduct(product);
+    setProductPhoto(product?.imageDataUrl ?? '');
+    setModal('product');
+  };
+
+  const downloadCatalog = () => {
+    const doc = new jsPDF();
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(20);
+    doc.text(companyInfo.name, 18, 22);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(10);
+    doc.text(`${companyInfo.phone} · ${companyInfo.email} · ${companyInfo.address}`, 18, 30);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(15);
+    doc.text('Catálogo de produtos', 18, 46);
+    doc.setFont('helvetica', 'normal');
+    let y = 60;
+    for (const product of activeProducts) {
+      if (y > 275) {
+        doc.addPage();
+        y = 20;
+      }
+      doc.text(product.name, 18, y);
+      doc.text(product.category, 110, y);
+      doc.text(money(product.priceCents), 190, y, { align: 'right' });
+      y += 8;
+    }
+    doc.save('catalogo-atelie-terra.pdf');
+    notify('Catálogo baixado em PDF. Você já pode compartilhar o arquivo com seus clientes.');
+  };
+
+  const completeSale = async () => {
+    if (!cart.length) return notify('Adicione ao menos um produto para finalizar.');
+    const saleLines = cart.flatMap((item) => {
+      const product = products.find((entry) => entry.id === item.productId);
+      return product ? [{ productId: item.productId, name: product.name, quantity: item.quantity, unitPriceCents: item.isGift ? 0 : product.priceCents, isGift: item.isGift }] : [];
+    });
+    const number = `VD-${String(Date.now()).slice(-6)}`;
+    try {
+      await db.transaction('rw', db.products, db.movements, db.sales, db.receivables, async () => {
+        for (const line of saleLines) {
+          const product = await db.products.get(line.productId);
+          if (!product || product.stock < line.quantity) throw new Error(`Estoque insuficiente para ${line.name}.`);
+        }
+        for (const line of saleLines) {
+          const product = await db.products.get(line.productId);
+          if (!product) continue;
+          await db.products.update(line.productId, { stock: product.stock - line.quantity });
+          await db.movements.add({
+            companyId: activeCompanyId!,
+            productId: line.productId,
+            createdAt: new Date().toISOString(),
+            kind: 'sale',
+            quantity: -line.quantity,
+            reason: `${line.isGift ? 'Brinde' : 'Venda'} ${number}`,
+          });
+        }
+        const saleId = await db.sales.add({
+          companyId: activeCompanyId!,
+          number,
+          createdAt: new Date().toISOString(),
+          clientName: selectedClient?.name ?? 'Cliente não identificado',
+          clientId: selectedClient?.id,
+          payment,
+          items: saleLines,
+          totalCents: orderTotal,
+          discountCents,
+          freightCents: payableFreight,
+          freightCourtesy: freightEnabled && freightCourtesy,
+          installmentCount: payment === 'Crédito' ? installmentCount : undefined,
+        });
+        if (payment === 'Crédito' && installmentCount > 1) {
+          const firstDueDate = new Date();
+          const originalDay = firstDueDate.getDate();
+          const baseMonth = firstDueDate.getMonth();
+          firstDueDate.setDate(1);
+          for (let index = 1; index <= installmentCount; index += 1) {
+            const dueDate = new Date(firstDueDate);
+            dueDate.setMonth(baseMonth + index);
+            const lastDay = new Date(dueDate.getFullYear(), dueDate.getMonth() + 1, 0).getDate();
+            dueDate.setDate(Math.min(originalDay, lastDay));
+            const baseAmount = Math.floor(orderTotal / installmentCount);
+            const amountCents = baseAmount + (index <= orderTotal % installmentCount ? 1 : 0);
+            await db.receivables.add({
+              companyId: activeCompanyId!,
+              saleId,
+              saleNumber: number,
+              clientId: selectedClient?.id,
+              clientName: selectedClient?.name ?? 'Cliente não identificado',
+              installment: index,
+              installmentCount,
+              amountCents,
+              dueDate: dueDate.toISOString(),
+              status: 'open',
+            });
+          }
+        }
+      });
+      setCart([]);
+      setSelectedClient(null);
+      setSelectedClient(null);
+      setClientSearch('');
+      setFreightEnabled(false);
+      setFreightCents(0);
+      setFreightCourtesy(false);
+      setDiscountValue('');
+      await refresh();
+      notify(`Venda ${number} finalizada com sucesso.`);
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Não foi possível finalizar a venda.');
+      await refresh();
+    }
+  };
+
+  const saveProduct = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const price = Number(String(form.get('price')).replace(',', '.'));
+    const cost = Number(String(form.get('cost') || 0).replace(',', '.'));
+    const initialStock = Math.max(0, Number(form.get('stock') || 0));
+    const name = String(form.get('name') ?? '').trim();
+    const category = String(form.get('category') ?? '').trim();
+    if (!name || !category || !Number.isFinite(price) || price <= 0 || !Number.isFinite(cost) || cost < 0) return notify('Informe nome, categoria e valores válidos.');
+    const nextCode = String(Math.max(0, ...products.map((product) => Number(product.code) || 0)) + 1).padStart(4, '0');
+    const productData = {
+        name,
+        category,
+        priceCents: Math.round(price * 100),
+        costCents: Math.round(cost * 100),
+        minimumStock: Math.max(0, Number(form.get('minimumStock') || 0)),
+        imageDataUrl: String(form.get('imageDataUrl') || productPhoto || editProduct?.imageDataUrl || '') || undefined,
+      };
+    if (editProduct?.id) {
+      await db.products.update(editProduct.id, productData);
+    } else {
+      await db.transaction('rw', db.products, db.movements, async () => {
+        const productId = await db.products.add({ ...productData, companyId: activeCompanyId!, code: nextCode, stock: initialStock, active: true, createdAt: new Date().toISOString() });
+        if (initialStock > 0) {
+          await db.movements.add({ companyId: activeCompanyId!, productId, createdAt: new Date().toISOString(), kind: 'initial', quantity: initialStock, reason: 'Estoque inicial' });
+        }
+      });
+    }
+    setModal(null);
+    setEditProduct(null);
+    setProductPhoto('');
+    await refresh();
+    notify('Produto cadastrado.');
+  };
+
+  const saveClient = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const name = String(form.get('name') ?? '').trim();
+    const phone = String(form.get('phone') ?? '').trim();
+    if (!name || !phone) return notify('Informe nome e WhatsApp do cliente.');
+    await db.clients.add({ companyId: activeCompanyId!, name, phone, email: String(form.get('email') ?? '').trim() || undefined, cpf: String(form.get('cpf') ?? '').trim() || undefined, address: String(form.get('address') ?? '').trim() || undefined, active: true });
+    setModal(null);
+    await refresh();
+    notify('Cliente cadastrado.');
+  };
+
+  const saveBudget = async () => {
+    if (!cart.length) return notify('Adicione ao menos um produto para gerar o orçamento.');
+    const number = `OR-${String(Date.now()).slice(-6)}`;
+    const lines = cart.flatMap((item) => {
+      const product = products.find((entry) => entry.id === item.productId);
+      return product ? [{ productId: item.productId, name: product.name, quantity: item.quantity, unitPriceCents: item.isGift ? 0 : product.priceCents, isGift: item.isGift }] : [];
+    });
+    const doc = new jsPDF();
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(19);
+    doc.text(companyInfo.name, 18, 22);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(10);
+    doc.text(companyInfo.address, 18, 29);
+    doc.text(`${companyInfo.phone} · ${companyInfo.email}`, 18, 35);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(15);
+    doc.text(`Orçamento ${number}`, 18, 50);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(10);
+    doc.text(`Emitido em ${dateLong(new Date().toISOString())}`, 18, 57);
+    doc.text(`Cliente: ${selectedClient?.name ?? 'Não identificado'}`, 18, 64);
+    const rightEdge = doc.internal.pageSize.getWidth() - 18;
+    const unitPriceColumn = rightEdge - 28;
+    let y = 81;
+    doc.setFont('helvetica', 'bold');
+    doc.text('Produto', 18, y);
+    doc.text('Qtd.', 110, y);
+    doc.text('Unitário', unitPriceColumn, y, { align: 'right' });
+    doc.text('Subtotal', rightEdge, y, { align: 'right' });
+    y += 7;
+    doc.setFont('helvetica', 'normal');
+    for (const line of lines) {
+      if (y > 270) {
+        doc.addPage();
+        y = 20;
+      }
+      const subtotal = line.unitPriceCents * line.quantity;
+      doc.text(line.isGift ? `${line.name} (brinde)` : line.name, 18, y, { maxWidth: 84 });
+      doc.text(String(line.quantity), 110, y);
+      doc.text(money(line.unitPriceCents), unitPriceColumn, y, { align: 'right' });
+      doc.text(money(subtotal), rightEdge, y, { align: 'right' });
+      y += 8;
+    }
+    y += 6;
+    if (discountCents > 0) {
+      doc.text('Desconto', 18, y);
+      doc.text(`- ${money(discountCents)}`, rightEdge, y, { align: 'right' });
+      y += 8;
+    }
+    if (freightEnabled) {
+      doc.text(`Frete${freightCourtesy ? ' (cortesia)' : ''}`, 18, y);
+      doc.text(freightCourtesy ? 'Grátis' : money(freightCents), rightEdge, y, { align: 'right' });
+      y += 8;
+    }
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(12);
+    doc.text('Total do orçamento', 18, y + 4);
+    doc.text(money(orderTotal), rightEdge, y + 4, { align: 'right' });
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.text('Validade: 7 dias. Orçamento não reserva estoque.', 18, y + 14);
+    await db.budgets.add({
+      companyId: activeCompanyId!,
+      number,
+      createdAt: new Date().toISOString(),
+      validUntil: new Date(Date.now() + 7 * 86400000).toISOString(),
+      clientName: selectedClient?.name ?? 'Não identificado',
+      items: lines,
+      freightCents: freightEnabled && !freightCourtesy ? freightCents : 0,
+      freightCourtesy: freightEnabled && freightCourtesy,
+      totalCents: orderTotal,
+      discountCents,
+    });
+    doc.save(`orcamento-${number.toLowerCase()}.pdf`);
+    await refresh();
+    notify(`Orçamento ${number} salvo e baixado em PDF.`);
+  };
+
+  const saveStockMovement = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!stockProduct?.id) return;
+    const form = new FormData(event.currentTarget);
+    const quantity = Math.floor(Number(form.get('quantity')));
+    const reason = String(form.get('reason') ?? '').trim();
+    if (!quantity || quantity < 1 || !reason) return notify('Informe uma quantidade e o motivo da movimentação.');
+    try {
+      await db.transaction('rw', db.products, db.movements, async () => {
+      const current = await db.products.get(stockProduct.id!);
+      if (!current) return;
+      if (stockMode === 'adjustment' && current.stock < quantity) throw new Error('A saída não pode ser maior que o saldo disponível.');
+      const delta = stockMode === 'entry' ? quantity : -quantity;
+      await db.products.update(current.id!, { stock: current.stock + delta });
+      await db.movements.add({ companyId: activeCompanyId!, productId: current.id!, createdAt: new Date().toISOString(), kind: stockMode, quantity: delta, reason });
+    });
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Não foi possível registrar a movimentação.');
+      return;
+    }
+    setModal(null);
+    setStockProduct(null);
+    await refresh();
+    notify(stockMode === 'entry' ? 'Entrada de estoque registrada.' : 'Saída de estoque registrada.');
+  };
+
+  const installApp = async () => {
+    if (!installEvent) {
+      setShowInstallHelp(true);
+      return;
+    }
+    await installEvent.prompt();
+    await installEvent.userChoice;
+    setInstallEvent(null);
+  };
+
+  const openStock = (product: Product, mode: 'entry' | 'adjustment') => {
+    setStockProduct(product);
+    setStockMode(mode);
+    setModal('stock');
+  };
+
+  const filteredProducts = activeProducts.filter((product) => `${product.name} ${product.code} ${product.category}`.toLocaleLowerCase('pt-BR').includes(query.toLocaleLowerCase('pt-BR')));
+  const filteredClients = clients.filter((client) => `${client.name} ${client.phone}`.toLocaleLowerCase('pt-BR').includes(query.toLocaleLowerCase('pt-BR')));
+  const matchingClientOptions = clients.filter((client) => `${client.name} ${client.phone}`.toLocaleLowerCase('pt-BR').includes(clientSearch.toLocaleLowerCase('pt-BR')));
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <a className="brand" href="#inicio" onClick={(event) => { event.preventDefault(); setView('home'); }}>
+          <span className="brand-mark"><ShoppingBag size={21} strokeWidth={2.2} /></span>
+          <span className="brand-copy"><strong>VendaFácil</strong><small>GESTÃO DA LOJA</small></span>
+        </a>
+        <div className="company-selector">
+          <button className="company-switch" type="button" onClick={() => setCompanyMenuOpen(!companyMenuOpen)} aria-expanded={companyMenuOpen}>
+            <span className="company-avatar">{(activeCompany?.name ?? 'AT').split(' ').map((part) => part[0]).slice(0, 2).join('')}</span>
+            <span className="company-copy"><strong>{activeCompany?.name ?? 'Selecionar empresa'}</strong><small>Empresa ativa</small></span>
+            <ChevronDown size={16} />
+          </button>
+          {companyMenuOpen && <div className="company-menu"><span className="section-kicker">EMPRESAS COM ACESSO</span>{accessibleCompanies.map((company) => <button key={company.id} type="button" className={company.id === activeCompanyId ? 'selected' : ''} onClick={() => void changeCompany(company.id!)}><span className="company-menu-avatar">{company.name.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><span>{company.name}</span>{company.id === activeCompanyId && <Check size={15} />}</button>)}{!accessibleCompanies.length && <small className="company-menu-empty">Nenhuma empresa vinculada.</small>}</div>}
+        </div>
+        <div className="nav-caption">MENU PRINCIPAL</div>
+        <nav className="main-nav" aria-label="Navegação principal">
+          {navigation.map(({ id, label, icon: Icon }) => (
+            <button key={id} type="button" className={`nav-item ${view === id ? 'selected' : ''}`} onClick={() => { setView(id); setQuery(''); }}>
+              <Icon size={18} strokeWidth={1.9} /><span>{label}</span>
+              {id === 'inventory' && lowStock.length > 0 && <span className="nav-count">{lowStock.length}</span>}
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-bottom">
+          <div className="help-box">
+            <span className="help-icon"><CircleDollarSign size={17} /></span>
+            <strong>Venda de hoje</strong>
+            <span>{money(todayTotal)}</span>
+            <small>{todaySales.length} {todaySales.length === 1 ? 'pedido' : 'pedidos'} registrados</small>
+          </div>
+          <button className="profile-row" type="button">
+            <span className="profile-avatar">RS</span>
+            <span className="profile-copy"><strong>{userAccounts.find((user) => user.id === demoAdminId)?.name ?? 'Rodrigo Salsa'}</strong><small>Administrador geral</small></span>
+            <ChevronDown size={15} />
+          </button>
+          <div className="version-label">VendaFácil · versão 0.1.0</div>
+        </div>
+      </aside>
+
+      <main className="main-area">
+        <header className="topbar">
+          <div className="topbar-heading">
+            <span className="date-label"><CalendarDays size={14} /> {todayLabel}</span>
+            <h1>{pageTitle}</h1>
+          </div>
+          <div className="topbar-actions">
+            <label className="global-search"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={`Buscar em ${pageTitle.toLocaleLowerCase('pt-BR')}`} aria-label={`Buscar em ${pageTitle}`} /><kbd>⌘ K</kbd></label>
+            <button className="icon-button theme-toggle" type="button" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} aria-label={theme === 'dark' ? 'Mudar para tema claro' : 'Mudar para tema escuro'} title={theme === 'dark' ? 'Tema claro' : 'Tema escuro'}>{theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}</button>
+            <button className="install-button" type="button" onClick={() => void installApp()}><Download size={16} /><span>Instalar app</span></button>
+            <button className="icon-button notification-button" type="button" aria-label="Notificações" onClick={() => notify(`${lowStock.length} produtos precisam de atenção.`)}><Bell size={18} />{lowStock.length > 0 && <i />}</button>
+            <button className="top-user" type="button" aria-label="Perfil do usuário"><span>RS</span><ChevronDown size={14} /></button>
+          </div>
+        </header>
+
+        {loading ? <div className="loading-state"><span className="loading-spinner" />Abrindo sua loja...</div> : (
+          <div className="page-content">
+            {accessibleCompanies.length > 1 && <label className="mobile-company-context"><Store size={15} /><span>Empresa</span><select aria-label="Trocar empresa" value={activeCompanyId ?? ''} onChange={(event) => void changeCompany(Number(event.target.value))}>{accessibleCompanies.map((company) => <option key={company.id} value={company.id}>{company.name}</option>)}</select><ChevronDown size={14} /></label>}
+            {view === 'home' && <Dashboard sales={sales} products={activeProducts} lowStock={lowStock} todayTotal={todayTotal} todaySales={todaySales} promotionDays={promotionDays} promotionStart={promotionStart} promotionEnd={promotionEnd} onNavigate={setView} onMetricClick={(period) => { setView('sales'); setFilterSales(true); const end = new Date(); const start = new Date(); if (period === 'today') start.setHours(0, 0, 0, 0); else start.setDate(1); setSalesStart(start.toISOString().slice(0, 10)); setSalesEnd(end.toISOString().slice(0, 10)); }} />}
+            {view === 'sales' && <>
+              <SalesPage products={filteredProducts} allProducts={activeProducts} clients={matchingClientOptions} cart={cart.filter((item) => !item.isGift)} total={orderTotal} query={query} clientSearch={clientSearch} selectedClient={selectedClient} payment={payment} setQuery={setQuery} setClientSearch={setClientSearch} setSelectedClient={setSelectedClient} setPayment={setPayment} addToCart={addToCart} adjustCart={adjustCart} completeSale={() => void completeSale()} onQuickClient={() => setModal('client')} />
+              <SalesAdvancedPanel products={activeProducts} cart={cart} total={orderTotal} discountCents={discountCents} discountMode={discountMode} discountValue={discountValue} payment={payment} installmentCount={installmentCount} freightEnabled={freightEnabled} freightCents={freightCents} freightCourtesy={freightCourtesy} sales={sales} budgets={budgets} filterSales={filterSales} salesStart={salesStart} salesEnd={salesEnd} setDiscountMode={setDiscountMode} setDiscountValue={setDiscountValue} setInstallmentCount={setInstallmentCount} setFreightEnabled={setFreightEnabled} setFreightCents={setFreightCents} setFreightCourtesy={setFreightCourtesy} setFilterSales={setFilterSales} setSalesStart={setSalesStart} setSalesEnd={setSalesEnd} addGift={addGift} adjustGiftCart={adjustGiftCart} saveBudget={() => void saveBudget()} />
+            </>}
+            {view === 'clients' && <><ClientsPage clients={filteredClients} onNew={() => setModal('client')} /><ClientHistoryBrowser clients={filteredClients} onSelect={(client) => { setSelectedHistoryClient(client); setModal('history'); }} /></>}
+            {view === 'inventory' && <><InventoryPage products={filteredProducts} movements={movements} onNew={() => openProductForm()} onStock={openStock} /><ProductPricingEditor products={filteredProducts} onEdit={openProductForm} /></>}
+            {view === 'catalog' && <><CatalogPage products={activeProducts} /><CatalogExportPanel products={activeProducts} onExport={downloadCatalog} /></>}
+            {view === 'finance' && <><FinancePage sales={sales} /><ReceivablesPanel receivables={receivables} /></>}
+            {view === 'reports' && <ReportsPage sales={sales} products={activeProducts} clientsCount={clients.length} />}
+            {view === 'settings' && <><SettingsPage onInstall={() => void installApp()} companyName={activeCompany?.name ?? 'Ateliê Terra'} /><ThemePromotionSettings theme={theme} setTheme={setTheme} companyColor={companyColor} setCompanyColor={setCompanyColor} promotionDays={promotionDays} setPromotionDays={setPromotionDays} promotionStart={promotionStart} setPromotionStart={setPromotionStart} promotionEnd={promotionEnd} setPromotionEnd={setPromotionEnd} /><UserAccessSettings companies={companies} users={userAccounts} memberships={memberships} currentUserId={demoAdminId} onCreateCompany={createCompany} onCreateUser={createUserAccount} onUpdateStatus={updateUserStatus} onDeleteUser={deleteUserAccount} /></>}
+          </div>
+        )}
+      </main>
+
+      <nav className="mobile-nav" aria-label="Navegação móvel">
+        {navigation.slice(0, 5).map(({ id, label, icon: Icon }) => (
+          <button key={id} className={view === id ? 'selected' : ''} type="button" onClick={() => { setView(id); setQuery(''); setMobileMoreOpen(false); }}>
+            <Icon size={19} /><span>{id === 'inventory' ? 'Estoque' : label}</span>
+          </button>
+        ))}
+        <button className={mobileMoreOpen || navigation.slice(5).some((item) => item.id === view) ? 'selected' : ''} type="button" onClick={() => setMobileMoreOpen(!mobileMoreOpen)} aria-expanded={mobileMoreOpen}>
+          <MoreHorizontal size={19} /><span>Mais</span>
+        </button>
+      </nav>
+      {mobileMoreOpen && <div className="mobile-more-menu">{navigation.slice(5).map(({ id, label, icon: Icon }) => <button key={id} type="button" className={view === id ? 'selected' : ''} onClick={() => { setView(id); setQuery(''); setMobileMoreOpen(false); }}><Icon size={17} />{label}</button>)}</div>}
+
+      {modal && <ModalShell title={modal === 'product' ? editProduct ? 'Editar produto' : 'Novo produto' : modal === 'client' ? 'Novo cliente' : modal === 'history' ? `Compras de ${selectedHistoryClient?.name ?? 'cliente'}` : stockMode === 'entry' ? 'Entrada de estoque' : 'Saída de estoque'} onClose={() => { setModal(null); setStockProduct(null); setSelectedHistoryClient(null); }}>
+        {modal === 'product' && <form className="form-stack" onSubmit={(event) => void saveProduct(event)}>
+          <p className="form-hint">{editProduct ? `Código ${editProduct.code} · o estoque é ajustado na tela de estoque.` : 'O código será preenchido automaticamente.'}</p>
+          <label>Nome do produto<input name="name" autoFocus defaultValue={editProduct?.name ?? ''} placeholder="Ex.: Camiseta essencial" required /></label>
+          <div className="form-row"><label>Categoria<input name="category" defaultValue={editProduct?.category ?? ''} placeholder="Ex.: Roupas" required /></label><label>Preço de compra<input name="cost" type="number" min="0" step="0.01" defaultValue={editProduct ? ((editProduct.costCents ?? 0) / 100).toFixed(2) : ''} placeholder="0,00" /></label></div>
+          <div className="form-row"><label>Preço de venda<input name="price" type="number" min="0.01" step="0.01" defaultValue={editProduct ? (editProduct.priceCents / 100).toFixed(2) : ''} placeholder="0,00" required /></label><label>Estoque mínimo<input name="minimumStock" type="number" min="0" step="1" defaultValue={editProduct?.minimumStock ?? 0} /></label></div>
+          {!editProduct && <label>Estoque inicial<input name="stock" type="number" min="0" step="1" defaultValue="0" /></label>}
+          {editProduct && <label>Estoque atual<input value={`${editProduct.stock} unidades`} readOnly /></label>}
+          <label className="photo-upload-label">Foto do produto<input type="file" accept="image/*" capture="environment" onChange={(event) => { const file = event.target.files?.[0]; if (!file) return; const reader = new FileReader(); reader.onload = () => setProductPhoto(String(reader.result ?? '')); reader.readAsDataURL(file); }} /><span className="photo-upload-control"><ImagePlus size={18} /> Escolher foto ou abrir câmera <small>JPG, PNG ou imagem do aparelho</small></span></label>
+          {productPhoto && <div className="photo-preview"><img src={productPhoto} alt="Prévia do produto" /><button className="icon-button small" type="button" aria-label="Remover foto" onClick={() => setProductPhoto('')}><X size={15} /></button></div>}
+          <input type="hidden" name="imageDataUrl" value={productPhoto} />
+          <div className="form-actions"><button className="button-secondary" type="button" onClick={() => { setModal(null); setEditProduct(null); setProductPhoto(''); }}>Cancelar</button><button className="button-primary" type="submit"><Check size={16} /> Salvar produto</button></div>
+        </form>}
+        {modal === 'client' && <form className="form-stack" onSubmit={(event) => void saveClient(event)}>
+          <p className="form-hint">Cadastro rápido para agilizar o atendimento.</p>
+          <label>Nome completo<input name="name" autoFocus placeholder="Nome do cliente" required /></label>
+          <label>Celular / WhatsApp<input name="phone" type="tel" placeholder="(00) 00000-0000" required /></label>
+          <div className="form-row"><label>CPF <span className="optional-label">opcional</span><input name="cpf" inputMode="numeric" placeholder="000.000.000-00" /></label><label>Endereço <span className="optional-label">opcional</span><input name="address" placeholder="Rua, número, bairro" /></label></div>
+          <label>E-mail <span className="optional-label">opcional</span><input name="email" type="email" placeholder="cliente@email.com" /></label>
+          <div className="form-actions"><button className="button-secondary" type="button" onClick={() => setModal(null)}>Cancelar</button><button className="button-primary" type="submit"><Check size={16} /> Salvar cliente</button></div>
+        </form>}
+        {modal === 'stock' && <form className="form-stack" onSubmit={(event) => void saveStockMovement(event)}>
+          <div className="stock-product-summary"><span className="product-glyph"><Package size={20} /></span><span><strong>{stockProduct?.name}</strong><small>Saldo atual: {stockProduct?.stock ?? 0} un.</small></span></div>
+          <label>Quantidade<input name="quantity" autoFocus type="number" min="1" step="1" placeholder="0" required /></label>
+          <label>Motivo<input name="reason" placeholder={stockMode === 'entry' ? 'Ex.: Compra do fornecedor' : 'Ex.: Ajuste de inventário'} required /></label>
+          <div className="form-actions"><button className="button-secondary" type="button" onClick={() => setModal(null)}>Cancelar</button><button className="button-primary" type="submit"><Check size={16} /> Registrar</button></div>
+        </form>}
+        {modal === 'history' && selectedHistoryClient && <ClientHistory client={selectedHistoryClient} sales={clientSales} />}
+      </ModalShell>}
+
+      {showInstallHelp && <ModalShell title="Instalar VendaFácil" onClose={() => setShowInstallHelp(false)}>
+        <div className="install-help"><span className="install-illustration"><Smartphone size={30} /></span><p>Adicione o sistema à tela inicial para abrir em modo de aplicativo.</p><ol><li>Toque em <strong>Compartilhar</strong> no navegador.</li><li>Escolha <strong>Adicionar à Tela de Início</strong>.</li><li>Confirme em <strong>Adicionar</strong>.</li></ol><button className="button-primary full-button" type="button" onClick={() => setShowInstallHelp(false)}>Entendi</button></div>
+      </ModalShell>}
+      {toast && <div className="toast-message" role="status"><Check size={17} />{toast}</div>}
+    </div>
+  );
+}
+
+function Dashboard({ sales, products, lowStock, todayTotal, todaySales, promotionDays, promotionStart, promotionEnd, onNavigate, onMetricClick }: {
+  sales: Sale[]; products: Product[]; lowStock: Product[]; todayTotal: number; todaySales: Sale[]; promotionDays: number; promotionStart: string; promotionEnd: string; onNavigate: (view: View) => void; onMetricClick: (period: 'today' | 'month') => void;
+}) {
+  const monthTotal = sales.filter((sale) => new Date(sale.createdAt).getMonth() === new Date().getMonth()).reduce((sum, sale) => sum + sale.totalCents, 0);
+  const stockValue = products.reduce((sum, product) => sum + product.priceCents * product.stock, 0);
+  const periodStart = promotionStart ? new Date(`${promotionStart}T00:00:00`) : new Date(Date.now() - promotionDays * 86400000);
+  const periodEnd = promotionEnd ? new Date(`${promotionEnd}T23:59:59`) : new Date();
+  const salesInPromotionWindow = sales.filter((sale) => {
+    const date = new Date(sale.createdAt);
+    return date >= periodStart && date <= periodEnd;
+  });
+  const unitsSold = (productId: number | undefined) => salesInPromotionWindow.flatMap((sale) => sale.items).filter((item) => item.productId === productId && !item.isGift).reduce((sum, item) => sum + item.quantity, 0);
+  const rankedProducts = products.slice().sort((a, b) => unitsSold(b.id) - unitsSold(a.id));
+  const slowProducts = rankedProducts.slice().sort((a, b) => unitsSold(a.id) - unitsSold(b.id)).slice(0, 4);
+  const maxBar = Math.max(1, ...[34, 58, 42, 75, 55, 88, 63]);
+  const days = ['S', 'T', 'Q', 'Q', 'S', 'S', 'D'];
+  return <>
+    <div className="welcome-row"><div><div className="eyebrow">HOJE · {todayLabel.toUpperCase()}</div><h2>Bom dia, Rodrigo <span>☀</span></h2><p>Aqui está o resumo da sua loja.</p></div><button className="button-primary" type="button" onClick={() => onNavigate('sales')}><Plus size={17} /> Nova venda</button></div>
+    <section className="metric-grid" aria-label="Indicadores do dia">
+      <MetricCard label="Vendas de hoje" value={money(todayTotal)} change={todaySales.length ? `${todaySales.length} pedidos` : 'Ainda sem vendas'} icon={CircleDollarSign} accent="green" trend={todaySales.length > 0} onClick={() => onMetricClick('today')} />
+      <MetricCard label="Pedidos no mês" value={String(sales.filter((sale) => new Date(sale.createdAt).getMonth() === new Date().getMonth()).length)} change={`${money(monthTotal)} faturados`} icon={ShoppingBag} accent="blue" trend={false} onClick={() => onMetricClick('month')} />
+      <MetricCard label="Produtos em estoque" value={String(products.reduce((sum, product) => sum + product.stock, 0))} change={`${products.length} produtos ativos`} icon={Package} accent="yellow" trend={false} onClick={() => onNavigate('inventory')} />
+      <MetricCard label="Abaixo do mínimo" value={String(lowStock.length).padStart(2, '0')} change={lowStock.length ? 'Atenção necessária' : 'Tudo em dia'} icon={TriangleAlert} accent="coral" trend={false} onClick={() => onNavigate('inventory')} />
+    </section>
+    <section className="dashboard-grid">
+      <div className="panel sales-chart-panel">
+        <div className="panel-heading"><div><span className="section-kicker">DESEMPENHO</span><h3>Visão geral das vendas</h3></div><button className="select-button" type="button">Esta semana <ChevronDown size={14} /></button></div>
+        <div className="chart-summary"><strong>{money(todayTotal)}</strong><span className={`trend-pill ${todaySales.length ? 'up' : ''}`}>{todaySales.length ? <ArrowUpRight size={14} /> : <Clock3 size={14} />}{todaySales.length ? 'Hoje' : 'Aguardando vendas'}</span><small>Faturamento registrado hoje</small></div>
+        <div className="bar-chart" aria-label="Gráfico demonstrativo de vendas da semana">{[34, 58, 42, 75, 55, 88, 63].map((height, index) => <div className="bar-column" key={`${days[index]}-${index}`}><div className="bar-track"><span className={index === 5 ? 'bar-fill highlight' : 'bar-fill'} style={{ height: `${height / maxBar * 100}%` }} /></div><small>{days[index]}</small></div>)}</div>
+        <div className="chart-legend"><span><i /> Vendas</span><span className="chart-note">Dados locais deste dispositivo</span></div>
+      </div>
+      <div className="panel alerts-panel">
+        <div className="panel-heading"><div><span className="section-kicker">ACOMPANHAMENTO</span><h3>Precisa de atenção</h3></div><span className="alert-count">{lowStock.length}</span></div>
+        {lowStock.length ? <div className="alert-list">{lowStock.slice(0, 3).map((product) => <div className="alert-row" key={product.id}><span className="alert-symbol"><TriangleAlert size={16} /></span><span className="alert-copy"><strong>{product.name}</strong><small>{product.stock === 0 ? 'Sem estoque' : `${product.stock} un. restantes`} · mínimo {product.minimumStock}</small></span><ArrowRight size={16} /></div>)}</div> : <div className="empty-alert"><span className="check-orb"><Check size={19} /></span><strong>Estoque em dia</strong><span>Nenhum produto abaixo do mínimo.</span></div>}
+        <button className="text-action" type="button" onClick={() => onNavigate('inventory')}>Ver estoque completo <ArrowRight size={15} /></button>
+      </div>
+      <div className="panel recent-panel">
+        <div className="panel-heading"><div><span className="section-kicker">MOVIMENTO</span><h3>Vendas recentes</h3></div><button className="text-action compact" type="button" onClick={() => onNavigate('sales')}>Ver todas <ArrowRight size={14} /></button></div>
+        {sales.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>Pedido</th><th>Cliente</th><th>Data</th><th>Pagamento</th><th className="align-right">Total</th></tr></thead><tbody>{sales.slice(0, 4).map((sale) => <tr key={sale.id}><td><strong className="order-id">{sale.number}</strong></td><td>{sale.clientName}</td><td>{dateShort(sale.createdAt)}</td><td><span className="status-dot"><i />{sale.payment}</span></td><td className="align-right"><strong>{money(sale.totalCents)}</strong></td></tr>)}</tbody></table></div> : <EmptyState icon={ShoppingBag} title="Nenhuma venda por aqui" text="Suas vendas recentes vão aparecer nesta lista." />}
+      </div>
+      <div className="panel stock-value-panel"><div className="panel-heading"><div><span className="section-kicker">SEU ESTOQUE</span><h3>Valor em produtos</h3></div><Package size={19} className="panel-icon" /></div><strong className="stock-total">{money(stockValue)}</strong><p>Valor calculado pelo preço de venda.</p><button className="text-action" type="button" onClick={() => onNavigate('inventory')}>Gerenciar produtos <ArrowRight size={15} /></button></div>
+      <div className="panel outlet-panel"><div className="panel-heading"><div><span className="section-kicker">SAÍDA DE PRODUTOS</span><h3>Mais e menos vendidos</h3></div><span className="period-label">{promotionStart && promotionEnd ? `${dateShort(promotionStart)} a ${dateShort(promotionEnd)}` : `Últimos ${promotionDays} dias`}</span></div><div className="outlet-columns"><div><strong className="outlet-label">MAIS VENDIDOS</strong>{rankedProducts.slice(0, 3).map((product, index) => <div className="outlet-row" key={`top-${product.id}`}><span className="outlet-rank">0{index + 1}</span><strong>{product.name}</strong><span>{unitsSold(product.id)} un.</span></div>)}</div><div><strong className="outlet-label">BAIXA SAÍDA · SUGESTÃO DE PROMOÇÃO</strong>{slowProducts.map((product) => <div className="outlet-row slow" key={`slow-${product.id}`}><span className="outlet-rank"><TriangleAlert size={13} /></span><strong>{product.name}</strong><span>{unitsSold(product.id)} un.</span></div>)}</div></div></div>
+    </section>
+  </>;
+}
+
+function MetricCard({ label, value, change, icon: Icon, accent, trend, onClick }: { label: string; value: string; change: string; icon: typeof CircleDollarSign; accent: string; trend: boolean; onClick?: () => void }) {
+  return <button className="metric-card" type="button" onClick={onClick}><span className="metric-top"><span>{label}</span><span className={`metric-icon ${accent}`}><Icon size={18} /></span></span><strong className="metric-value">{value}</strong><span className="metric-foot"><span className={trend ? 'metric-change positive' : 'metric-change'}>{trend ? <ArrowUpRight size={13} /> : null}{change}</span></span></button>;
+}
+
+function SalesPage({ products, allProducts, clients, cart, total, query, clientSearch, selectedClient, payment, setQuery, setClientSearch, setSelectedClient, setPayment, addToCart, adjustCart, completeSale, onQuickClient }: {
+  products: Product[]; allProducts: Product[]; clients: Client[]; cart: { productId: number; quantity: number }[]; total: number; query: string; clientSearch: string; selectedClient: Client | null; payment: string; setQuery: (value: string) => void; setClientSearch: (value: string) => void; setSelectedClient: (client: Client | null) => void; setPayment: (value: string) => void; addToCart: (product: Product) => void; adjustCart: (productId: number, amount: number) => void; completeSale: () => void; onQuickClient: () => void;
+}) {
+  const shownProducts = query ? products : allProducts.slice(0, 5);
+  const [clientOpen, setClientOpen] = useState(false);
+  return <div className="sales-screen">
+    <div className="sales-main-column">
+      <section className="panel sale-client-panel"><div className="sale-section-heading"><span className="step-number">01</span><div><h3>Cliente</h3><p>Opcional para venda rápida</p></div></div>{selectedClient ? <div className="selected-client"><span className="client-avatar">{selectedClient.name.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><span><strong>{selectedClient.name}</strong><small>{selectedClient.phone}</small></span><button className="icon-button small" aria-label="Remover cliente" type="button" onClick={() => setSelectedClient(null)}><X size={15} /></button></div> : <div className="client-lookup"><div className="lookup-input"><Search size={17} /><input value={clientSearch} onFocus={() => setClientOpen(true)} onChange={(event) => { setClientSearch(event.target.value); setClientOpen(true); }} placeholder="Buscar por nome, CPF ou telefone" /><kbd>F2</kbd></div><button className="button-secondary quick-add" type="button" onClick={onQuickClient}><Plus size={15} /> Cadastro rápido</button>{clientOpen && clientSearch && <div className="lookup-results">{clients.slice(0, 5).map((client) => <button key={client.id} type="button" onClick={() => { setSelectedClient(client); setClientSearch(''); setClientOpen(false); }}><span className="client-avatar mini">{client.name.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><span><strong>{client.name}</strong><small>{client.phone}</small></span></button>)}{!clients.length && <span className="lookup-empty">Nenhum cliente encontrado.</span>}</div>}</div>}</section>
+      <section className="panel sale-products-panel"><div className="sale-section-heading"><span className="step-number">02</span><div><h3>Produtos</h3><p>Busque, selecione ou use o leitor</p></div><span className="keyboard-shortcut"><kbd>F3</kbd> Buscar produto</span></div><div className="product-lookup"><Search size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Nome, código ou código de barras" /><button type="button" aria-label="Leitor de código de barras" onClick={() => document.querySelector<HTMLInputElement>('.product-lookup input')?.focus()}><Smartphone size={17} /></button></div><div className="quick-products-heading"><span>{query ? 'RESULTADOS' : 'ADICIONAR RAPIDAMENTE'}</span><small>{shownProducts.length} produtos</small></div><div className="quick-product-grid">{shownProducts.map((product, index) => <button key={product.id} className="quick-product" type="button" onClick={() => addToCart(product)} disabled={product.stock === 0}><span className={`product-tile tile-${index % 5}`}><Package size={21} /><small>{product.category}</small></span><span className="quick-product-info"><strong>{product.name}</strong><small>{product.stock > 0 ? `${product.stock} disponíveis` : 'Sem estoque'}</small><b>{money(product.priceCents)}</b></span><span className="add-product"><Plus size={16} /></span></button>)}{!shownProducts.length && <div className="no-results">Nenhum produto encontrado.</div>}</div></section>
+      <section className="panel cart-panel"><div className="sale-section-heading"><span className="step-number">03</span><div><h3>Itens da venda</h3><p>{cart.reduce((sum, item) => sum + item.quantity, 0)} unidades</p></div><button className="text-action compact" type="button" onClick={() => setQuery('')}>Limpar busca</button></div>{cart.length ? <div className="cart-lines">{cart.map((item) => { const product = allProducts.find((entry) => entry.id === item.productId); if (!product) return null; return <div className="cart-line" key={item.productId}><span className="cart-product-icon"><Package size={18} /></span><span className="cart-product-name"><strong>{product.name}</strong><small>{product.code} · {money(product.priceCents)} / un.</small></span><div className="quantity-control"><button type="button" aria-label="Diminuir quantidade" onClick={() => adjustCart(item.productId, -1)}><Minus size={13} /></button><strong>{item.quantity}</strong><button type="button" aria-label="Aumentar quantidade" onClick={() => adjustCart(item.productId, 1)}><Plus size={13} /></button></div><strong className="cart-line-total">{money(product.priceCents * item.quantity)}</strong></div>; })}</div> : <EmptyState icon={ShoppingCart} title="Sua venda começa aqui" text="Escolha um produto acima para adicionar à venda." />}</section>
+    </div>
+    <aside className="panel sale-summary"><div className="summary-heading"><span className="section-kicker">RESUMO DO PEDIDO</span><span className="live-dot"><i /> Em andamento</span></div><div className="summary-count"><span>{cart.reduce((sum, item) => sum + item.quantity, 0)} itens</span><span>{money(total)}</span></div><div className="summary-separator" /><div className="summary-total"><span>Total a pagar</span><strong>{money(total)}</strong></div><label className="payment-label">Forma de pagamento</label><div className="payment-options">{['Pix', 'Dinheiro', 'Débito', 'Crédito'].map((option) => <button type="button" key={option} onClick={() => setPayment(option)} className={payment === option ? 'payment-option active' : 'payment-option'}>{option}</button>)}</div>{payment === 'Dinheiro' && <label className="received-field">Valor recebido<input type="number" min="0" step="0.01" placeholder="0,00" /></label>}<div className="summary-note"><Check size={15} /><span>O estoque é atualizado ao finalizar a venda.</span></div><button className="finish-sale-button" type="button" onClick={completeSale} disabled={!cart.length}>Finalizar venda <span>F9</span></button><button className="budget-button" type="button" onClick={() => window.alert('Orçamentos estarão disponíveis em uma próxima fase.')}>Salvar como orçamento</button><div className="secure-note"><span className="secure-mark"><Check size={12} /></span>Os dados ficam salvos neste dispositivo</div></aside>
+  </div>;
+}
+
+function ClientsPage({ clients, onNew }: { clients: Client[]; onNew: () => void }) {
+  return <><PageIntro eyebrow="RELACIONAMENTO" title="Seus clientes, sempre por perto." description={`${clients.length} clientes cadastrados neste dispositivo.`} action={<button className="button-primary" type="button" onClick={onNew}><Plus size={17} /> Novo cliente</button>} /><div className="panel table-panel"><div className="table-toolbar"><div><strong>Lista de clientes</strong><span>Informações de contato e relacionamento</span></div><button className="button-secondary" type="button"><CalendarDays size={15} /> Recentes</button></div>{clients.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>Cliente</th><th>WhatsApp</th><th>E-mail</th><th>Status</th><th></th></tr></thead><tbody>{clients.map((client) => <tr key={client.id}><td><div className="table-person"><span className="client-avatar mini">{client.name.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><strong>{client.name}</strong></div></td><td>{client.phone}</td><td>{client.email ?? '—'}</td><td><span className="tag-status"><i /> Ativo</span></td><td><button className="row-action" aria-label={`Abrir ${client.name}`} type="button"><ArrowRight size={16} /></button></td></tr>)}</tbody></table></div> : <EmptyState icon={UsersRound} title="Nenhum cliente encontrado" text="Cadastre seu primeiro cliente para começar." />}</div></>;
+}
+
+function InventoryPage({ products, movements, onNew, onStock }: { products: Product[]; movements: StockMovement[]; onNew: () => void; onStock: (product: Product, mode: 'entry' | 'adjustment') => void }) {
+  const totalUnits = products.reduce((sum, product) => sum + product.stock, 0);
+  return <><PageIntro eyebrow="PRODUTOS E ESTOQUE" title="Tudo em ordem, peça por peça." description="Acompanhe seus produtos e mantenha o estoque atualizado." action={<button className="button-primary" type="button" onClick={onNew}><Plus size={17} /> Novo produto</button>} /><section className="inventory-stats"><div className="inventory-stat"><span>Produtos ativos</span><strong>{products.length}</strong></div><div className="inventory-stat"><span>Unidades em estoque</span><strong>{totalUnits}</strong></div><div className="inventory-stat"><span>Abaixo do mínimo</span><strong className={products.some((product) => product.stock <= product.minimumStock) ? 'warn-text' : ''}>{products.filter((product) => product.stock <= product.minimumStock).length}</strong></div><div className="inventory-stat"><span>Movimentações</span><strong>{movements.length}</strong></div></section><div className="panel table-panel"><div className="table-toolbar"><div><strong>Produtos</strong><span>Preço e disponibilidade atualizados</span></div><button className="button-secondary" type="button"><span className="green-dot" /> Ativos <ChevronDown size={14} /></button></div><div className="table-wrap"><table className="data-table inventory-table"><thead><tr><th>Produto</th><th>Código</th><th>Categoria</th><th>Preço</th><th>Em estoque</th><th>Mínimo</th><th>Ações</th></tr></thead><tbody>{products.map((product, index) => <tr key={product.id}><td><div className="table-product"><span className={`tiny-product-art tile-${index % 5}`}><Package size={17} /></span><strong>{product.name}</strong></div></td><td className="muted-cell">{product.code}</td><td>{product.category}</td><td><strong>{money(product.priceCents)}</strong></td><td><span className={product.stock <= product.minimumStock ? 'stock-quantity low' : 'stock-quantity'}>{product.stock} un.</span></td><td>{product.minimumStock} un.</td><td><div className="row-buttons"><button type="button" aria-label={`Entrada de ${product.name}`} onClick={() => onStock(product, 'entry')}><Plus size={15} /></button><button type="button" aria-label={`Saída de ${product.name}`} onClick={() => onStock(product, 'adjustment')}><Minus size={15} /></button></div></td></tr>)}</tbody></table></div></div></>;
+}
+
+function CatalogPage({ products }: { products: Product[] }) {
+  return <><PageIntro eyebrow="VITRINE DIGITAL" title="Sua loja, pronta para compartilhar." description="Escolha produtos ativos para montar uma vitrine simples." action={<button className="button-primary" type="button" onClick={() => window.alert('A publicação de catálogos está planejada para a Fase 2.')}>Criar catálogo <ArrowRight size={16} /></button>} /><div className="catalog-layout"><div className="panel catalog-preview"><div className="catalog-cover"><span className="catalog-logo"><Store size={23} /></span><span className="catalog-brand">ATELIÊ TERRA</span><h3>Escolhas feitas<br />para durar.</h3><p>Peças especiais para o seu dia a dia.</p></div><div className="catalog-preview-heading"><strong>Novidades</strong><span>{products.length} produtos</span></div><div className="catalog-items">{products.slice(0, 4).map((product, index) => <article className="catalog-product" key={product.id}><div className={`catalog-art tile-${index % 5}`}><Package size={22} /></div><strong>{product.name}</strong><span>{money(product.priceCents)}</span></article>)}</div></div><div className="catalog-aside"><span className="section-kicker">CATÁLOGO DA LOJA</span><h2>Uma vitrine que acompanha seus produtos.</h2><p>Os produtos ativos e seus preços são usados para criar a prévia. A publicação online, os pedidos pelo catálogo e a geração de PDF entram na próxima fase.</p><div className="catalog-checklist"><span><Check size={16} /> {products.length} produtos ativos</span><span><Check size={16} /> Preços em tempo real nesta prévia</span><span><Check size={16} /> Layout adaptado para celular</span></div></div></div></>;
+}
+
+function FinancePage({ sales }: { sales: Sale[] }) {
+  const gross = sales.reduce((sum, sale) => sum + sale.totalCents, 0);
+  return <><PageIntro eyebrow="CONTROLE FINANCEIRO" title="Entradas e saídas, sem perder o fio." description="Resumo baseado nas vendas registradas neste dispositivo." action={<button className="button-secondary" type="button" onClick={() => window.alert('Contas a pagar serão incluídas em uma próxima fase.')}>+ Nova despesa</button>} /><div className="finance-metrics"><div className="panel finance-card"><span>Vendas registradas</span><strong>{money(gross)}</strong><small>Valor bruto das vendas</small></div><div className="panel finance-card"><span>Contas a receber</span><strong>{money(0)}</strong><small>Nenhuma parcela em aberto</small></div><div className="panel finance-card"><span>Despesas registradas</span><strong>{money(0)}</strong><small>Sem lançamentos neste período</small></div></div><div className="panel table-panel"><div className="table-toolbar"><div><strong>Recebimentos recentes</strong><span>Vendas finalizadas</span></div><button className="button-secondary" type="button"><CalendarDays size={15} /> Este mês <ChevronDown size={14} /></button></div>{sales.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>Pedido</th><th>Data</th><th>Cliente</th><th>Forma</th><th className="align-right">Valor</th></tr></thead><tbody>{sales.map((sale) => <tr key={sale.id}><td><strong className="order-id">{sale.number}</strong></td><td>{dateShort(sale.createdAt)}</td><td>{sale.clientName}</td><td>{sale.payment}</td><td className="align-right"><strong>{money(sale.totalCents)}</strong></td></tr>)}</tbody></table></div> : <EmptyState icon={WalletCards} title="Ainda não há recebimentos" text="As vendas finalizadas vão aparecer aqui." />}</div></>;
+}
+
+function ReportsPage({ sales, products, clientsCount }: { sales: Sale[]; products: Product[]; clientsCount: number }) {
+  const sold = sales.flatMap((sale) => sale.items).reduce((sum, item) => sum + item.quantity, 0);
+  const gross = sales.reduce((sum, sale) => sum + sale.totalCents, 0);
+  const best = products.slice().sort((a, b) => b.stock - a.stock)[0];
+  return <><PageIntro eyebrow="ANÁLISE DA LOJA" title="Os números que ajudam a decidir." description="Indicadores do histórico registrado neste dispositivo." action={<button className="button-secondary" type="button" onClick={() => window.print()}><Download size={16} /> Imprimir resumo</button>} /><section className="report-highlights"><div className="report-highlight"><span className="report-icon teal"><CircleDollarSign size={18} /></span><small>Faturamento registrado</small><strong>{money(gross)}</strong><span>{sales.length} vendas</span></div><div className="report-highlight"><span className="report-icon orange"><ShoppingBag size={18} /></span><small>Itens vendidos</small><strong>{sold}</strong><span>Unidades totais</span></div><div className="report-highlight"><span className="report-icon blue"><UsersRound size={18} /></span><small>Clientes cadastrados</small><strong>{clientsCount}</strong><span>Veja a lista de clientes</span></div></section><div className="report-grid"><div className="panel report-panel"><span className="section-kicker">DESTAQUE DO ESTOQUE</span><h3>Produto com maior saldo</h3>{best ? <div className="report-best"><span className="product-glyph"><Package size={19} /></span><strong>{best.name}</strong><span>{best.stock} unidades</span></div> : <p>Nenhum produto cadastrado.</p>}</div><div className="panel report-panel"><span className="section-kicker">PERÍODO ATUAL</span><h3>Visão do negócio</h3><p>Relatórios por período, lucro, curva ABC e exportação estarão disponíveis nas próximas fases.</p></div></div></>;
+}
+
+function SettingsPage({ onInstall, companyName }: { onInstall: () => void; companyName: string }) {
+  return <><PageIntro eyebrow="PREFERÊNCIAS" title="Ajuste a loja ao seu jeito." description="Informações básicas e opções deste dispositivo." /><div className="settings-layout"><div className="panel settings-panel"><div className="settings-heading"><span className="company-avatar large">{companyName.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><div><strong>{companyName}</strong><small>Empresa ativa</small></div><button className="button-secondary" type="button" onClick={() => window.alert('Edição dos dados da empresa estará disponível em uma próxima fase.')}>Editar</button></div><div className="settings-list"><div><span>Nome fantasia</span><strong>{companyName}</strong></div><div><span>Moeda</span><strong>Real brasileiro (BRL)</strong></div><div><span>Persistência dos dados</span><strong>IndexedDB neste dispositivo</strong></div></div></div><div className="panel settings-install"><span className="install-illustration"><Smartphone size={25} /></span><div><strong>Leve o VendaFácil com você</strong><p>Instale o aplicativo no celular, tablet ou computador para abrir em uma janela própria.</p></div><button className="button-primary" type="button" onClick={onInstall}><Download size={16} /> Instalar aplicativo</button></div><div className="privacy-note"><Check size={16} /><span>O banco de dados local não tem mensalidade e mantém os registros apenas neste navegador e dispositivo. Faça cópias de segurança antes de trocar de aparelho.</span></div></div></>;
+}
+
+function UserAccessSettings({ companies, users, memberships, currentUserId, onCreateCompany, onCreateUser, onUpdateStatus, onDeleteUser }: {
+  companies: Company[];
+  users: UserAccount[];
+  memberships: CompanyMembership[];
+  currentUserId: number | null;
+  onCreateCompany: (name: string, city: string) => Promise<void>;
+  onCreateUser: (name: string, email: string, role: AccountRole, companyIds: number[]) => Promise<void>;
+  onUpdateStatus: (userId: number, status: AccountStatus) => Promise<void>;
+  onDeleteUser: (userId: number) => Promise<void>;
+}) {
+  const [companyName, setCompanyName] = useState('');
+  const [companyCity, setCompanyCity] = useState('');
+  const [userName, setUserName] = useState('');
+  const [userEmail, setUserEmail] = useState('');
+  const [userRole, setUserRole] = useState<AccountRole>('seller');
+  const [selectedCompanies, setSelectedCompanies] = useState<number[]>([]);
+  const roleLabels: Record<AccountRole, string> = {
+    'general-admin': 'Administrador geral',
+    'company-admin': 'Administrador da empresa',
+    manager: 'Gerente',
+    seller: 'Vendedor',
+    stock: 'Estoquista',
+    finance: 'Financeiro',
+  };
+  const statusLabels: Record<AccountStatus, string> = { pending: 'Aguardando aprovação', active: 'Acesso permitido', disabled: 'Acesso desabilitado' };
+
+  return <section className="user-access-section">
+    <PageIntro eyebrow="ACESSO E EQUIPE" title="Usuários e empresas" description="Vincule cada conta às empresas que poderá acessar e gerencie a situação do acesso." />
+    <div className="access-demo-notice"><TriangleAlert size={16} /><span>Modo local de demonstração: estes vínculos não substituem autenticação. Para controlar logins reais e sincronizar acessos entre dispositivos, será necessário conectar um backend.</span></div>
+    <div className="panel company-management-panel"><div className="panel-heading"><div><span className="section-kicker">EMPRESAS</span><h3>Empresas cadastradas</h3></div><span className="company-count">{companies.length}</span></div><div className="company-list">{companies.map((company) => <div className="company-list-row" key={company.id}><span className="company-menu-avatar">{company.name.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><span><strong>{company.name}</strong><small>{company.city ?? 'Localidade não informada'}</small></span><span className="company-member-count">{memberships.filter((membership) => membership.companyId === company.id).length} acessos</span></div>)}</div><form className="company-create-form" onSubmit={(event) => { event.preventDefault(); void onCreateCompany(companyName, companyCity).then(() => { setCompanyName(''); setCompanyCity(''); }); }}><label>Nome da empresa<input value={companyName} onChange={(event) => setCompanyName(event.target.value)} placeholder="Ex.: Loja Centro" required /></label><label>Cidade / unidade<input value={companyCity} onChange={(event) => setCompanyCity(event.target.value)} placeholder="Ex.: Campinas, SP" /></label><button className="button-secondary" type="submit"><Plus size={15} /> Adicionar empresa</button></form></div>
+    <div className="panel user-management-panel"><div className="panel-heading"><div><span className="section-kicker">USUÁRIOS</span><h3>Adicionar acesso</h3></div><UsersRound size={18} /></div><form className="user-create-form" onSubmit={(event) => { event.preventDefault(); void onCreateUser(userName, userEmail, userRole, selectedCompanies).then(() => { setUserName(''); setUserEmail(''); setSelectedCompanies([]); }); }}><div className="user-create-fields"><label>Nome completo<input value={userName} onChange={(event) => setUserName(event.target.value)} placeholder="Nome da pessoa" required /></label><label>E-mail<input type="email" value={userEmail} onChange={(event) => setUserEmail(event.target.value)} placeholder="pessoa@empresa.com" required /></label><label>Perfil<select value={userRole} onChange={(event) => setUserRole(event.target.value as AccountRole)}>{Object.entries(roleLabels).map(([role, label]) => <option key={role} value={role}>{label}</option>)}</select></label></div><fieldset className="company-access-fieldset"><legend>Empresas que poderá acessar</legend>{companies.length ? companies.map((company) => <label key={company.id}><input type="checkbox" checked={selectedCompanies.includes(company.id!)} onChange={(event) => setSelectedCompanies((current) => event.target.checked ? [...current, company.id!] : current.filter((id) => id !== company.id))} /><span>{company.name}</span></label>) : <span className="form-hint">Cadastre uma empresa para continuar.</span>}</fieldset><button className="button-primary" type="submit" disabled={!companies.length}><UserPlus size={15} /> Criar como pendente</button></form></div>
+    <div className="panel table-panel access-users-table"><div className="table-toolbar"><div><strong>Acessos cadastrados</strong><span>Novos usuários aguardam aprovação do administrador.</span></div></div>{users.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>Usuário</th><th>Perfil</th><th>Empresas autorizadas</th><th>Situação</th><th>Ações</th></tr></thead><tbody>{users.map((user) => { const userCompanies = memberships.filter((membership) => membership.userId === user.id).map((membership) => companies.find((company) => company.id === membership.companyId)?.name).filter((name): name is string => Boolean(name)); return <tr key={user.id}><td><div className="user-cell"><strong>{user.name}</strong><small>{user.email}</small></div></td><td>{roleLabels[user.role]}</td><td><div className="company-tags">{userCompanies.length ? userCompanies.map((name) => <span key={name}>{name}</span>) : <span className="muted-cell">Sem empresas</span>}</div></td><td><span className={`access-status ${user.status}`}><i />{statusLabels[user.status]}</span></td><td><div className="access-actions">{user.status === 'active' ? <button className="button-secondary" type="button" onClick={() => void onUpdateStatus(user.id!, 'disabled')}>Desabilitar</button> : <button className="button-primary" type="button" onClick={() => void onUpdateStatus(user.id!, 'active')}>{user.status === 'pending' ? 'Permitir acesso' : 'Reativar'}</button>}{user.id !== currentUserId && <button className="delete-user-button" type="button" onClick={() => void onDeleteUser(user.id!)}>Excluir</button>}</div></td></tr>; })}</tbody></table></div> : <EmptyState icon={UsersRound} title="Nenhum usuário cadastrado" text="Adicione usuários para configurar acessos por empresa." />}</div>
+  </section>;
+}
+
+function SalesAdvancedPanel({ products, cart, total, discountCents, discountMode, discountValue, payment, installmentCount, freightEnabled, freightCents, freightCourtesy, sales, budgets, filterSales, salesStart, salesEnd, setDiscountMode, setDiscountValue, setInstallmentCount, setFreightEnabled, setFreightCents, setFreightCourtesy, setFilterSales, setSalesStart, setSalesEnd, addGift, adjustGiftCart, saveBudget }: {
+  products: Product[]; cart: CartLine[]; total: number; discountCents: number; discountMode: 'amount' | 'percent'; discountValue: string; payment: string; installmentCount: number; freightEnabled: boolean; freightCents: number; freightCourtesy: boolean; sales: Sale[]; budgets: Budget[]; filterSales: boolean; salesStart: string; salesEnd: string;
+  setDiscountMode: (value: 'amount' | 'percent') => void; setDiscountValue: (value: string) => void; setInstallmentCount: (value: number) => void; setFreightEnabled: (value: boolean) => void; setFreightCents: (value: number) => void; setFreightCourtesy: (value: boolean) => void; setFilterSales: (value: boolean) => void; setSalesStart: (value: string) => void; setSalesEnd: (value: string) => void; addGift: (product: Product) => void; adjustGiftCart: (productId: number, amount: number) => void; saveBudget: () => void;
+}) {
+  const [giftProductId, setGiftProductId] = useState('');
+  const giftItems = cart.filter((item) => item.isGift);
+  const visibleSales = sales.filter((sale) => {
+    if (!filterSales) return true;
+    const date = sale.createdAt.slice(0, 10);
+    return (!salesStart || date >= salesStart) && (!salesEnd || date <= salesEnd);
+  }).slice(0, 8);
+  return <section className="sales-extra-grid">
+    <div className="panel sales-options-panel">
+      <div className="panel-heading"><div><span className="section-kicker">OPÇÕES DA VENDA</span><h3>Brindes, entrega e parcelas</h3></div></div>
+      <div className="advanced-option"><div className="advanced-option-title"><span className="option-icon credit"><CircleDollarSign size={16} /></span><div><strong>Desconto opcional</strong><small>Aplicado ao subtotal dos produtos, sem reduzir o frete.</small></div></div><div className="advanced-inline discount-control"><select aria-label="Tipo de desconto" value={discountMode} onChange={(event) => setDiscountMode(event.target.value as 'amount' | 'percent')}><option value="amount">Valor em R$</option><option value="percent">Percentual</option></select><label><input aria-label="Valor do desconto" type="number" min="0" max={discountMode === 'percent' ? 100 : undefined} step="0.01" value={discountValue} onChange={(event) => setDiscountValue(event.target.value)} placeholder={discountMode === 'percent' ? '0%' : '0,00'} />{discountMode === 'percent' ? '%' : 'R$'}</label></div>{discountCents > 0 && <div className="discount-preview">Desconto aplicado: <strong>- {money(discountCents)}</strong></div>}</div>
+      <div className="advanced-option"><div className="advanced-option-title"><span className="option-icon gift"><Gift size={16} /></span><div><strong>Adicionar brinde</strong><small>O item sai do estoque e não entra no total.</small></div></div><div className="advanced-inline"><select aria-label="Produto para brinde" value={giftProductId} onChange={(event) => setGiftProductId(event.target.value)}><option value="">Escolher produto</option>{products.filter((product) => product.stock > 0).map((product) => <option key={product.id} value={product.id}>{product.name} · {product.stock} disponíveis</option>)}</select><button className="button-secondary" type="button" disabled={!giftProductId} onClick={() => { const product = products.find((entry) => entry.id === Number(giftProductId)); if (product) addGift(product); }}><Plus size={14} /> Brinde</button></div>{giftItems.length > 0 && <div className="gift-lines">{giftItems.map((item) => { const product = products.find((entry) => entry.id === item.productId); return product ? <div className="gift-line" key={item.productId}><span><Gift size={13} /> {product.name}</span><div className="quantity-control"><button type="button" aria-label="Remover unidade de brinde" onClick={() => adjustGiftCart(product.id!, -1)}><Minus size={12} /></button><strong>{item.quantity}</strong><button type="button" aria-label="Adicionar unidade de brinde" onClick={() => addGift(product)}><Plus size={12} /></button></div><strong>Grátis</strong></div> : null; })}</div>}</div>
+      <div className="advanced-option"><label className="switch-row"><input type="checkbox" checked={freightEnabled} onChange={(event) => setFreightEnabled(event.target.checked)} /><span className="switch-visual" /><span className="option-icon delivery"><Truck size={16} /></span><span><strong>Adicionar frete</strong><small>Opcional · {freightCourtesy ? 'cortesia' : 'pago pelo cliente'}</small></span></label>{freightEnabled && <div className="advanced-inline freight-fields"><label>Valor do frete<input type="number" min="0" step="0.01" value={(freightCents / 100).toFixed(2)} onChange={(event) => setFreightCents(Math.round(Number(event.target.value || 0) * 100))} /></label><label>Pagamento<select value={freightCourtesy ? 'courtesy' : 'customer'} onChange={(event) => setFreightCourtesy(event.target.value === 'courtesy')}><option value="customer">Pago pelo cliente</option><option value="courtesy">Cortesia</option></select></label></div>}</div>
+      {payment === 'Crédito' && <div className="advanced-option"><div className="advanced-option-title"><span className="option-icon credit"><CreditCard size={16} /></span><div><strong>Parcelamento no crédito</strong><small>As parcelas serão lançadas em Contas a receber.</small></div></div><label className="installment-field">Quantidade de parcelas<input type="number" min="1" max="12" value={installmentCount} onChange={(event) => setInstallmentCount(Math.min(12, Math.max(1, Number(event.target.value))))} /></label><div className="installment-preview">{installmentCount} {installmentCount === 1 ? 'parcela' : 'parcelas'} de aproximadamente <strong>{money(Math.ceil(total / installmentCount))}</strong></div></div>}
+      <div className="advanced-total"><span>Total do pedido {freightEnabled && freightCourtesy ? '· frete cortesia' : ''}</span><strong>{money(total)}</strong></div>
+      <button className="button-primary budget-download" type="button" disabled={!cart.length} onClick={saveBudget}><FileText size={16} /> Salvar orçamento e baixar PDF</button>
+    </div>
+    <div className="panel sales-records-panel"><div className="panel-heading"><div><span className="section-kicker">HISTÓRICO</span><h3>Vendas registradas</h3></div><button className="text-action compact" type="button" onClick={() => setFilterSales(!filterSales)}>{filterSales ? 'Limpar filtro' : 'Filtrar período'}</button></div>{filterSales && <div className="date-filter"><label>De<input type="date" value={salesStart} onChange={(event) => setSalesStart(event.target.value)} /></label><label>Até<input type="date" value={salesEnd} onChange={(event) => setSalesEnd(event.target.value)} /></label></div>}{visibleSales.length ? <div className="records-list">{visibleSales.map((sale) => <div className="record-row" key={sale.id}><span className="record-icon"><ShoppingBag size={16} /></span><span><strong>{sale.number}</strong><small>{sale.clientName} · {dateShort(sale.createdAt)} · {sale.items.reduce((sum, item) => sum + item.quantity, 0)} itens</small></span><strong>{money(sale.totalCents)}</strong></div>)}</div> : <EmptyState icon={ShoppingBag} title="Sem vendas neste período" text="Ajuste as datas ou finalize uma venda." />}{budgets.length > 0 && <div className="budget-history"><strong>Orçamentos recentes</strong>{budgets.slice(0, 3).map((budget) => <span key={budget.id}>{budget.number} · {budget.clientName} · {money(budget.totalCents)}</span>)}</div>}</div>
+  </section>;
+}
+
+function ClientHistoryBrowser({ clients, onSelect }: { clients: Client[]; onSelect: (client: Client) => void }) {
+  const [clientId, setClientId] = useState('');
+  return <div className="panel history-browser"><div><span className="section-kicker">PERFIL DO CLIENTE</span><h3>Histórico de compras</h3><p>Consulte datas, quantidades e valores das compras por cliente.</p></div><div className="history-picker"><select aria-label="Selecionar cliente para consultar o histórico" value={clientId} onChange={(event) => setClientId(event.target.value)}><option value="">Selecione um cliente</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select><button className="button-secondary" type="button" disabled={!clientId} onClick={() => { const client = clients.find((entry) => entry.id === Number(clientId)); if (client) onSelect(client); }}><History size={15} /> Ver histórico</button></div></div>;
+}
+
+function ClientHistory({ client, sales }: { client: Client; sales: Sale[] }) {
+  const total = sales.reduce((sum, sale) => sum + sale.totalCents, 0);
+  return <div className="client-history-content"><div className="client-history-summary"><div><span>Total comprado</span><strong>{money(total)}</strong></div><div><span>Compras</span><strong>{sales.length}</strong></div><div><span>Itens</span><strong>{sales.reduce((sum, sale) => sum + sale.items.reduce((items, item) => items + item.quantity, 0), 0)}</strong></div></div><div className="client-contact-details"><span>{client.cpf ? `CPF ${client.cpf}` : 'CPF não informado'}</span><span>{client.address ?? 'Endereço não informado'}</span><span>{client.phone}</span></div>{sales.length ? <div className="purchase-history-list">{sales.map((sale) => <article key={sale.id}><div><strong>{sale.number}</strong><span>{dateLong(sale.createdAt)}</span></div><div>{sale.items.reduce((sum, item) => sum + item.quantity, 0)} itens</div><strong>{money(sale.totalCents)}</strong><small>{sale.items.map((item) => `${item.name}${item.isGift ? ' (brinde)' : ''} × ${item.quantity}`).join(', ')}</small></article>)}</div> : <EmptyState icon={History} title="Sem compras registradas" text="As vendas vinculadas a este cliente aparecerão aqui." />}</div>;
+}
+
+function ProductPricingEditor({ products, onEdit }: { products: Product[]; onEdit: (product: Product) => void }) {
+  return <div className="panel pricing-editor-panel"><div className="panel-heading"><div><span className="section-kicker">CADASTRO DE PRODUTOS</span><h3>Preços e edição</h3></div></div><div className="table-wrap"><table className="data-table"><thead><tr><th>Produto</th><th>Preço de compra</th><th>Preço de venda</th><th>Margem bruta</th><th></th></tr></thead><tbody>{products.map((product) => <tr key={product.id}><td><div className="table-product">{product.imageDataUrl ? <img className="tiny-product-art" src={product.imageDataUrl} alt="" /> : <span className="tiny-product-art"><Package size={16} /></span>}<strong>{product.name}</strong></div></td><td>{money(product.costCents ?? 0)}</td><td><strong>{money(product.priceCents)}</strong></td><td>{product.priceCents ? `${Math.round(((product.priceCents - (product.costCents ?? 0)) / product.priceCents) * 100)}%` : '—'}</td><td><button className="row-action" type="button" aria-label={`Editar ${product.name}`} onClick={() => onEdit(product)}><Pencil size={14} /></button></td></tr>)}</tbody></table></div></div>;
+}
+
+function CatalogExportPanel({ products, onExport }: { products: Product[]; onExport: () => void }) {
+  return <div className="panel catalog-export-panel"><span className="catalog-export-icon"><FileText size={20} /></span><div><strong>Enviar catálogo ao cliente</strong><p>Baixe a lista de produtos e preços em PDF para compartilhar por WhatsApp, e-mail ou impressão.</p></div><button className="button-primary" type="button" disabled={!products.length} onClick={onExport}><Download size={15} /> Exportar catálogo PDF</button></div>;
+}
+
+function ReceivablesPanel({ receivables }: { receivables: Receivable[] }) {
+  const total = receivables.filter((entry) => entry.status === 'open').reduce((sum, entry) => sum + entry.amountCents, 0);
+  return <div className="panel receivables-panel"><div className="panel-heading"><div><span className="section-kicker">CONTAS A RECEBER</span><h3>Parcelas futuras</h3></div><strong className="receivables-total">{money(total)} em aberto</strong></div>{receivables.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>Pedido</th><th>Cliente</th><th>Parcela</th><th>Vencimento</th><th className="align-right">Valor</th></tr></thead><tbody>{receivables.map((entry) => <tr key={entry.id}><td><strong className="order-id">{entry.saleNumber}</strong></td><td>{entry.clientName}</td><td>{entry.installment}/{entry.installmentCount}</td><td>{dateLong(entry.dueDate)}</td><td className="align-right"><strong>{money(entry.amountCents)}</strong></td></tr>)}</tbody></table></div> : <EmptyState icon={CreditCard} title="Nenhuma parcela futura" text="Vendas parceladas aparecerão nesta lista." />}</div>;
+}
+
+function ThemePromotionSettings({ theme, setTheme, companyColor, setCompanyColor, promotionDays, setPromotionDays, promotionStart, setPromotionStart, promotionEnd, setPromotionEnd }: {
+  theme: 'light' | 'dark'; setTheme: (value: 'light' | 'dark') => void; companyColor: string; setCompanyColor: (value: string) => void; promotionDays: number; setPromotionDays: (value: number) => void; promotionStart: string; setPromotionStart: (value: string) => void; promotionEnd: string; setPromotionEnd: (value: string) => void;
+}) {
+  return <section className="settings-feature-grid"><div className="panel theme-settings-panel"><div className="panel-heading"><div><span className="section-kicker">APARÊNCIA</span><h3>Personalize seu sistema</h3></div><Palette size={18} /></div><label className="setting-color-row"><span><strong>Cor da empresa</strong><small>Aplicada aos botões e destaques.</small></span><input aria-label="Cor principal da empresa" type="color" value={companyColor} onChange={(event) => setCompanyColor(event.target.value)} /></label><div className="setting-theme-row"><div><strong>Tema</strong><small>Alterne entre fundo claro e escuro.</small></div><div className="theme-options"><button className={theme === 'light' ? 'active' : ''} type="button" onClick={() => setTheme('light')}><Sun size={15} /> Claro</button><button className={theme === 'dark' ? 'active' : ''} type="button" onClick={() => setTheme('dark')}><Moon size={15} /> Escuro</button></div></div></div><div className="panel promotion-settings-panel"><div className="panel-heading"><div><span className="section-kicker">PROMOÇÕES</span><h3>Período para análise de saída</h3></div><CalendarDays size={18} /></div><p>Compare as vendas dentro do período e destaque itens sem saída ou com até uma unidade vendida.</p><div className="promotion-dates"><label>Início<input type="date" value={promotionStart} onChange={(event) => setPromotionStart(event.target.value)} /></label><label>Fim<input type="date" value={promotionEnd} onChange={(event) => setPromotionEnd(event.target.value)} /></label></div><label className="period-days-field">Período padrão de análise <span>(dias)</span><input type="number" min="1" max="365" value={promotionDays} onChange={(event) => setPromotionDays(Math.min(365, Math.max(1, Number(event.target.value))))} /></label></div></section>;
+}
+
+function PageIntro({ eyebrow, title, description, action }: { eyebrow: string; title: string; description: string; action?: React.ReactNode }) {
+  return <div className="page-intro"><div><span className="eyebrow">{eyebrow}</span><h2>{title}</h2><p>{description}</p></div>{action}</div>;
+}
+
+function EmptyState({ icon: Icon, title, text }: { icon: typeof Package; title: string; text: string }) {
+  return <div className="empty-state"><span><Icon size={21} /></span><strong>{title}</strong><p>{text}</p></div>;
+}
+
+function ModalShell({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="modal-window" role="dialog" aria-modal="true" aria-label={title}><div className="modal-heading"><div><span className="section-kicker">VENDAFÁCIL</span><h2>{title}</h2></div><button className="icon-button" type="button" onClick={onClose} aria-label="Fechar"><X size={19} /></button></div>{children}</section></div>;
+}
+
+export default App;
