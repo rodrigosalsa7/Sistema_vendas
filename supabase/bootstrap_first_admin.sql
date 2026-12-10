@@ -13,8 +13,18 @@ begin
   limit 1;
 
   if bootstrap_user_id is null then
-    raise exception 'No confirmed Auth user found for %', bootstrap_email;
+    raise exception 'No Auth user found for %', bootstrap_email;
   end if;
+
+  -- Confirm the e-mail and create the profile if the account was created before the schema existed.
+  update auth.users set email_confirmed_at = now()
+  where id = bootstrap_user_id and email_confirmed_at is null;
+
+  insert into public.profiles (id, email, full_name)
+  select u.id, coalesce(u.email, ''), coalesce(u.raw_user_meta_data ->> 'full_name', '')
+  from auth.users u
+  where u.id = bootstrap_user_id
+  on conflict (id) do nothing;
 
   select id into bootstrap_company_id
   from public.companies
