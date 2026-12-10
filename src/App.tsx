@@ -67,6 +67,20 @@ const money = (cents: number) => new Intl.NumberFormat('pt-BR', { style: 'curren
 const dateShort = (value: string) => new Intl.DateTimeFormat('pt-BR', { day: '2-digit', month: 'short' }).format(new Date(value));
 const dateLong = (value: string) => new Intl.DateTimeFormat('pt-BR', { day: '2-digit', month: 'long', year: 'numeric' }).format(new Date(value));
 const todayLabel = new Intl.DateTimeFormat('pt-BR', { weekday: 'long', day: 'numeric', month: 'long' }).format(new Date());
+/** Greeting by local time: morning 5h–11h59, afternoon 12h–17h59, night otherwise. */
+function greetingFor(date: Date) {
+  const hour = date.getHours();
+  if (hour >= 5 && hour < 12) return { text: 'Bom dia', icon: '☀' };
+  if (hour >= 12 && hour < 18) return { text: 'Boa tarde', icon: '☀' };
+  return { text: 'Boa noite', icon: '☾' };
+}
+
+function initialsOf(name: string) {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return '?';
+  return (parts.length === 1 ? parts[0].slice(0, 2) : parts[0][0] + parts[parts.length - 1][0]).toLocaleUpperCase('pt-BR');
+}
+
 const emptySnapshot: CompanySnapshotPayload = { products: [], clients: [], sales: [], movements: [], receivables: [], budgets: [] };
 const fileSlug = (value: string) => value.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'loja';
 
@@ -477,6 +491,11 @@ function App() {
   const pageTitle = navigation.find((item) => item.id === view)?.label ?? 'Início';
   const activeCompany = companies.find((company) => company.id === activeCompanyId);
   const storeName = activeCompany?.name ?? "Barcelo's Jóias";
+  const currentUserName = userAccounts.find((user) => user.id === demoAdminId)?.name
+    || (authSession?.user.user_metadata?.full_name as string | undefined)
+    || authSession?.user.email?.split('@')[0]
+    || 'Usuário';
+  const currentUserInitials = initialsOf(currentUserName);
   const accessibleCompanies = companies.filter((company) => company.active !== false && memberships.some((membership) => membership.userId === demoAdminId && membership.companyId === company.id));
   const activeProducts = products.filter((product) => product.active);
   const lowStock = activeProducts.filter((product) => product.stock <= product.minimumStock);
@@ -1087,8 +1106,8 @@ function App() {
             <small>{todaySales.length} {todaySales.length === 1 ? 'pedido' : 'pedidos'} registrados</small>
           </div>
           <button className="profile-row" type="button" onClick={() => { if (supabase) void signOut(); }} aria-label={supabase ? 'Sair da conta' : 'Perfil do usuário'}>
-            <span className="profile-avatar">RS</span>
-            <span className="profile-copy"><strong>{userAccounts.find((user) => user.id === demoAdminId)?.name ?? authSession?.user.user_metadata.full_name ?? 'Rodrigo Salsa'}</strong><small>{cloudRole ? roleLabels[cloudRole] : 'Administrador geral'}</small></span>
+            <span className="profile-avatar">{currentUserInitials}</span>
+            <span className="profile-copy"><strong>{currentUserName}</strong><small>{cloudRole ? roleLabels[cloudRole] : 'Administrador geral'}</small></span>
             <ChevronDown size={15} />
           </button>
           <div className="version-label">VendaFácil · versão 0.1.0</div>
@@ -1106,14 +1125,14 @@ function App() {
             <button className="icon-button theme-toggle" type="button" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} aria-label={theme === 'dark' ? 'Mudar para tema claro' : 'Mudar para tema escuro'} title={theme === 'dark' ? 'Tema claro' : 'Tema escuro'}>{theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}</button>
             <button className="install-button" type="button" onClick={() => void installApp()}><Download size={16} /><span>Instalar app</span></button>
             <button className="icon-button notification-button" type="button" aria-label="Notificações" onClick={() => notify(`${lowStock.length} produtos precisam de atenção.`)}><Bell size={18} />{lowStock.length > 0 && <i />}</button>
-            <button className="top-user" type="button" aria-label="Perfil do usuário"><span>RS</span><ChevronDown size={14} /></button>
+            <button className="top-user" type="button" aria-label={`Perfil de ${currentUserName}`} title={currentUserName}><span>{currentUserInitials}</span><ChevronDown size={14} /></button>
           </div>
         </header>
 
         {loading ? <div className="loading-state"><span className="loading-spinner" />Abrindo sua loja...</div> : (
           <div className="page-content">
             {accessibleCompanies.length > 1 && <label className="mobile-company-context"><Store size={15} /><span>Empresa</span><select aria-label="Trocar empresa" value={activeCompanyId ?? ''} onChange={(event) => void changeCompany(Number(event.target.value))}>{accessibleCompanies.map((company) => <option key={company.id} value={company.id}>{company.name}</option>)}</select><ChevronDown size={14} /></label>}
-            {view === 'home' && <Dashboard sales={sales} products={activeProducts} lowStock={lowStock} todayTotal={todayTotal} todaySales={todaySales} promotionDays={promotionDays} promotionStart={promotionStart} promotionEnd={promotionEnd} onNavigate={setView} onMetricClick={(period) => { setView('sales'); setFilterSales(true); const end = new Date(); const start = new Date(); if (period === 'today') start.setHours(0, 0, 0, 0); else start.setDate(1); setSalesStart(start.toISOString().slice(0, 10)); setSalesEnd(end.toISOString().slice(0, 10)); }} />}
+            {view === 'home' && <Dashboard userName={currentUserName} sales={sales} products={activeProducts} lowStock={lowStock} todayTotal={todayTotal} todaySales={todaySales} promotionDays={promotionDays} promotionStart={promotionStart} promotionEnd={promotionEnd} onNavigate={setView} onMetricClick={(period) => { setView('sales'); setFilterSales(true); const end = new Date(); const start = new Date(); if (period === 'today') start.setHours(0, 0, 0, 0); else start.setDate(1); setSalesStart(start.toISOString().slice(0, 10)); setSalesEnd(end.toISOString().slice(0, 10)); }} />}
             {view === 'sales' && <>
               <SalesPage products={filteredProducts} allProducts={activeProducts} clients={matchingClientOptions} cart={cart.filter((item) => !item.isGift)} total={orderTotal} query={query} clientSearch={clientSearch} selectedClient={selectedClient} payment={payment} setQuery={setQuery} setClientSearch={setClientSearch} setSelectedClient={setSelectedClient} setPayment={setPayment} addToCart={addToCart} adjustCart={adjustCart} completeSale={() => void completeSale()} onQuickClient={() => setModal('client')} />
               <SalesAdvancedPanel products={activeProducts} cart={cart} total={orderTotal} discountCents={discountCents} discountMode={discountMode} discountValue={discountValue} payment={payment} installmentCount={installmentCount} freightEnabled={freightEnabled} freightCents={freightCents} freightCourtesy={freightCourtesy} sales={sales} budgets={budgets} filterSales={filterSales} salesStart={salesStart} salesEnd={salesEnd} setDiscountMode={setDiscountMode} setDiscountValue={setDiscountValue} setInstallmentCount={setInstallmentCount} setFreightEnabled={setFreightEnabled} setFreightCents={setFreightCents} setFreightCourtesy={setFreightCourtesy} setFilterSales={setFilterSales} setSalesStart={setSalesStart} setSalesEnd={setSalesEnd} addGift={addGift} adjustGiftCart={adjustGiftCart} saveBudget={() => void saveBudget()} />
@@ -1181,9 +1200,17 @@ function App() {
   );
 }
 
-function Dashboard({ sales, products, lowStock, todayTotal, todaySales, promotionDays, promotionStart, promotionEnd, onNavigate, onMetricClick }: {
+function Dashboard({ userName, sales, products, lowStock, todayTotal, todaySales, promotionDays, promotionStart, promotionEnd, onNavigate, onMetricClick }: {
+  userName: string;
   sales: Sale[]; products: Product[]; lowStock: Product[]; todayTotal: number; todaySales: Sale[]; promotionDays: number; promotionStart: string; promotionEnd: string; onNavigate: (view: View) => void; onMetricClick: (period: 'today' | 'month') => void;
 }) {
+  // Re-render every minute so the greeting changes while the app stays open.
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(new Date()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const greeting = greetingFor(now);
   const monthTotal = sales.filter((sale) => new Date(sale.createdAt).getMonth() === new Date().getMonth()).reduce((sum, sale) => sum + sale.totalCents, 0);
   const stockValue = products.reduce((sum, product) => sum + product.priceCents * product.stock, 0);
   const periodStart = promotionStart ? new Date(`${promotionStart}T00:00:00`) : new Date(Date.now() - promotionDays * 86400000);
@@ -1198,7 +1225,7 @@ function Dashboard({ sales, products, lowStock, todayTotal, todaySales, promotio
   const maxBar = Math.max(1, ...[34, 58, 42, 75, 55, 88, 63]);
   const days = ['S', 'T', 'Q', 'Q', 'S', 'S', 'D'];
   return <>
-    <div className="welcome-row"><div><div className="eyebrow">HOJE · {todayLabel.toUpperCase()}</div><h2>Bom dia, Rodrigo <span>☀</span></h2><p>Aqui está o resumo da sua loja.</p></div><button className="button-primary" type="button" onClick={() => onNavigate('sales')}><Plus size={17} /> Nova venda</button></div>
+    <div className="welcome-row"><div><div className="eyebrow">HOJE · {todayLabel.toUpperCase()}</div><h2>{greeting.text}, {userName.split(' ')[0]} <span>{greeting.icon}</span></h2><p>Aqui está o resumo da sua loja.</p></div><button className="button-primary" type="button" onClick={() => onNavigate('sales')}><Plus size={17} /> Nova venda</button></div>
     <section className="metric-grid" aria-label="Indicadores do dia">
       <MetricCard label="Vendas de hoje" value={money(todayTotal)} change={todaySales.length ? `${todaySales.length} pedidos` : 'Ainda sem vendas'} icon={CircleDollarSign} accent="green" trend={todaySales.length > 0} onClick={() => onMetricClick('today')} />
       <MetricCard label="Pedidos no mês" value={String(sales.filter((sale) => new Date(sale.createdAt).getMonth() === new Date().getMonth()).length)} change={`${money(monthTotal)} faturados`} icon={ShoppingBag} accent="blue" trend={false} onClick={() => onMetricClick('month')} />
