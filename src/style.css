@@ -645,7 +645,7 @@ kbd { border: 1px solid #e5e8e4; border-radius: 4px; background: #f8f9f7; paddin
 .photo-upload-control small { margin-left: auto; color: #909b94; font-size: 8px; font-weight: 400; }
 .photo-preview { display: flex; align-items: center; gap: 9px; }
 .photo-preview img { width: 72px; height: 72px; object-fit: cover; border-radius: 7px; border: 1px solid #e3e8e1; }
-.budget-button { display: none; }
+.budget-button { display: inline-flex; min-height: 40px; border-color: var(--brand); color: var(--green); font-size: 11px; }
 
 html[data-theme="dark"] { color-scheme: dark; --ink: #e7eaec; --muted: #a4adb3; --line: #394147; --paper: #232a30; --green-soft: color-mix(in srgb, var(--brand), #232a30 82%); background: #181e23; }
 html[data-theme="dark"] body { color: var(--ink); background: #181e23; }
@@ -840,4 +840,45 @@ html[data-theme="dark"] .pending-access-row { border-color: #4a4230; }
 @media (max-width: 650px) {
   .company-list-row { flex-wrap: wrap; padding: 8px 0; }
   .company-row-actions { width: 100%; justify-content: flex-end; }
+}
+
+/* Client edit, budgets and order history */
+.row-buttons-inline { display: flex; gap: 6px; justify-content: flex-end; }
+.budget-button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; }
+.budget-button:disabled { opacity: .5; cursor: not-allowed; }
+.history-picker { flex-wrap: wrap; }
+.history-picker select { flex: 1 1 200px; }
+.record-icon.budget { color: #a87334; background: #faf0dc; }
+.form-select.compact { width: auto; min-height: 32px; font-size: 10px; }
+.budget-history-panel { margin-top: 13px; }
+.budget-history-panel .table-toolbar { flex-wrap: wrap; gap: 8px; }
+.order-list { display: grid; gap: 7px; padding: 4px 0; }
+.budget-history-panel .order-list { padding: 4px 14px 14px; }
+.order-card { border: 1px solid #e7ebe5; border-radius: 9px; background: #fffefa; overflow: hidden; }
+.order-card.expanded { border-color: var(--brand); }
+.order-card-main { width: 100%; display: flex; align-items: center; gap: 10px; padding: 9px 11px; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.order-card-title { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.order-card-title strong { font-size: 11px; }
+.order-card-title small { overflow: hidden; color: #87928b; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+.order-card-total { font-size: 11px; white-space: nowrap; }
+.order-card-chevron { flex: 0 0 auto; color: #9aa59e; transition: transform .15s ease; }
+.order-card.expanded .order-card-chevron { transform: rotate(180deg); }
+.order-card-details { display: grid; gap: 10px; padding: 0 11px 11px; }
+.order-items { width: 100%; border-collapse: collapse; font-size: 10px; }
+.order-items th { padding: 6px 4px; border-bottom: 1px solid #e7ebe5; color: #87928b; font-size: 8px; font-weight: 700; text-align: left; text-transform: uppercase; letter-spacing: .4px; }
+.order-items td { padding: 6px 4px; border-bottom: 1px solid #f0f2ee; }
+.order-items .align-right { text-align: right; }
+.order-card-facts { display: flex; flex-wrap: wrap; gap: 6px 14px; color: #6f7c74; font-size: 10px; }
+.order-card-facts strong { color: #2f4339; }
+.history-tabs { display: flex; gap: 6px; padding: 3px; border-radius: 9px; background: #f0f3ef; }
+.history-tabs button { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 34px; border: 0; border-radius: 7px; background: transparent; color: #6f7c74; font-size: 11px; font-weight: 600; cursor: pointer; }
+.history-tabs button.active { background: #fffefa; color: var(--green); box-shadow: 0 1px 4px rgba(27, 52, 43, .1); }
+html[data-theme="dark"] .order-card { background: #232a30; border-color: #3c454b; }
+html[data-theme="dark"] .order-card-facts strong { color: #e5e9eb; }
+html[data-theme="dark"] .order-items th, html[data-theme="dark"] .order-items td { border-color: #3c454b; }
+html[data-theme="dark"] .history-tabs { background: #1b2227; }
+html[data-theme="dark"] .history-tabs button.active { background: #2b343a; }
+@media (max-width: 650px) {
+  .order-items th:nth-child(3), .order-items td:nth-child(3) { display: none; }
+  .history-picker button { flex: 1; }
 }

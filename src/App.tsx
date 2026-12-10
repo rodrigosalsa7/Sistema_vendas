@@ -167,6 +167,8 @@ function App() {
   const [freightCents, setFreightCents] = useState(0);
   const [freightCourtesy, setFreightCourtesy] = useState(false);
   const [selectedHistoryClient, setSelectedHistoryClient] = useState<Client | null>(null);
+  const [historyTab, setHistoryTab] = useState<OrderKind>('sale');
+  const [editClient, setEditClient] = useState<Client | null>(null);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => localStorage.getItem('vf-theme') === 'dark' ? 'dark' : 'light');
   const [companyColor, setCompanyColor] = useState(() => localStorage.getItem('vf-company-color') ?? '#64748b');
   const [promotionDays, setPromotionDays] = useState(() => Number(localStorage.getItem('vf-promotion-days') ?? 30));
@@ -509,6 +511,7 @@ function App() {
     : Math.round(enteredDiscount * 100));
   const payableFreight = freightEnabled && !freightCourtesy ? freightCents : 0;
   const orderTotal = cartTotal - discountCents + payableFreight;
+  const clientBudgets = selectedHistoryClient ? budgets.filter((budget) => budget.clientId === selectedHistoryClient.id || (!budget.clientId && budget.clientName === selectedHistoryClient.name)) : [];
   const clientSales = selectedHistoryClient ? sales.filter((sale) => sale.clientId === selectedHistoryClient.id || (!sale.clientId && sale.clientName === selectedHistoryClient.name)) : [];
   const todaySales = sales.filter((sale) => new Date(sale.createdAt).toDateString() === new Date().toDateString());
   const todayTotal = todaySales.reduce((total, sale) => total + sale.totalCents, 0);
@@ -938,92 +941,88 @@ function App() {
     const name = String(form.get('name') ?? '').trim();
     const phone = String(form.get('phone') ?? '').trim();
     if (!name || !phone) return notify('Informe nome e WhatsApp do cliente.');
+    const data = {
+      name,
+      phone,
+      email: String(form.get('email') ?? '').trim() || undefined,
+      cpf: String(form.get('cpf') ?? '').trim() || undefined,
+      address: String(form.get('address') ?? '').trim() || undefined,
+    };
     await pullLatestSnapshot();
-    await db.clients.add({ companyId: activeCompanyId!, name, phone, email: String(form.get('email') ?? '').trim() || undefined, cpf: String(form.get('cpf') ?? '').trim() || undefined, address: String(form.get('address') ?? '').trim() || undefined, active: true });
+    const editing = editClient;
+    if (editing?.id && await db.clients.get(editing.id)) {
+      await db.transaction('rw', [db.clients, db.sales, db.budgets, db.receivables], async () => {
+        await db.clients.update(editing.id!, data);
+        // Keep the name shown in past sales, budgets and installments in sync with the edited client.
+        if (editing.name !== name) {
+          await db.sales.where('clientId').equals(editing.id!).modify({ clientName: name });
+          await db.receivables.filter((entry) => entry.clientId === editing.id).modify({ clientName: name });
+          await db.budgets.filter((entry) => entry.clientId === editing.id).modify({ clientName: name });
+        }
+      });
+    } else {
+      await db.clients.add({ companyId: activeCompanyId!, ...data, active: true });
+    }
     setModal(null);
+    setEditClient(null);
     if (supabase && !(await syncCompanySnapshot())) return;
     await refresh();
-    notify('Cliente cadastrado.');
+    if (editing && selectedClient?.id === editing.id) setSelectedClient({ ...editing, ...data });
+    notify(editing ? 'Cliente atualizado.' : 'Cliente cadastrado.');
+  };
+
+  const openClientForm = (client: Client | null) => {
+    setEditClient(client);
+    setModal('client');
+  };
+
+  const downloadOrder = async (kind: OrderKind, record: OrderRecord, mode: PdfMode) => {
+    const doc = buildOrderPdf({ storeName, city: activeCompany?.city, color: companyColor, kind, record });
+    const label = kind === 'sale' ? 'venda' : 'orcamento';
+    const result = await deliverPdf(doc, `${label}-${record.number.toLowerCase()}.pdf`, `${kind === 'sale' ? 'Venda' : 'Orçamento'} ${record.number}`, mode);
+    if (result === 'downloaded') notify(`PDF ${record.number} baixado.`);
+  };
+
+  const downloadClientHistory = async (kind: OrderKind) => {
+    if (!selectedHistoryClient) return;
+    const records: OrderRecord[] = kind === 'sale' ? clientSales : clientBudgets;
+    if (!records.length) return notify('Não há registros para baixar.');
+    const doc = buildHistoryPdf({ storeName, city: activeCompany?.city, color: companyColor, client: selectedHistoryClient, kind, records });
+    await deliverPdf(doc, `historico-${kind === 'sale' ? 'compras' : 'orcamentos'}-${fileSlug(selectedHistoryClient.name)}.pdf`, selectedHistoryClient.name, 'download');
+    notify('Histórico baixado em PDF.');
   };
 
   const saveBudget = async () => {
     if (!cart.length) return notify('Adicione ao menos um produto para gerar o orçamento.');
-    const number = `OR-${String(Date.now()).slice(-6)}`;
+    if (!activeCompanyId) return;
     const lines = cart.flatMap((item) => {
       const product = products.find((entry) => entry.id === item.productId);
       return product ? [{ productId: item.productId, name: product.name, quantity: item.quantity, unitPriceCents: item.isGift ? 0 : product.priceCents, isGift: item.isGift }] : [];
     });
-    const doc = new jsPDF();
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(19);
-    doc.text(storeName, 18, 22);
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(10);
-    if (activeCompany?.city) doc.text(activeCompany.city, 18, 29);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(15);
-    doc.text(`Orçamento ${number}`, 18, 50);
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(10);
-    doc.text(`Emitido em ${dateLong(new Date().toISOString())}`, 18, 57);
-    doc.text(`Cliente: ${selectedClient?.name ?? 'Não identificado'}`, 18, 64);
-    const rightEdge = doc.internal.pageSize.getWidth() - 18;
-    const unitPriceColumn = rightEdge - 28;
-    let y = 81;
-    doc.setFont('helvetica', 'bold');
-    doc.text('Produto', 18, y);
-    doc.text('Qtd.', 110, y);
-    doc.text('Unitário', unitPriceColumn, y, { align: 'right' });
-    doc.text('Subtotal', rightEdge, y, { align: 'right' });
-    y += 7;
-    doc.setFont('helvetica', 'normal');
-    for (const line of lines) {
-      if (y > 270) {
-        doc.addPage();
-        y = 20;
-      }
-      const subtotal = line.unitPriceCents * line.quantity;
-      doc.text(line.isGift ? `${line.name} (brinde)` : line.name, 18, y, { maxWidth: 84 });
-      doc.text(String(line.quantity), 110, y);
-      doc.text(money(line.unitPriceCents), unitPriceColumn, y, { align: 'right' });
-      doc.text(money(subtotal), rightEdge, y, { align: 'right' });
-      y += 8;
-    }
-    y += 6;
-    if (discountCents > 0) {
-      doc.text('Desconto', 18, y);
-      doc.text(`- ${money(discountCents)}`, rightEdge, y, { align: 'right' });
-      y += 8;
-    }
-    if (freightEnabled) {
-      doc.text(`Frete${freightCourtesy ? ' (cortesia)' : ''}`, 18, y);
-      doc.text(freightCourtesy ? 'Grátis' : money(freightCents), rightEdge, y, { align: 'right' });
-      y += 8;
-    }
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(12);
-    doc.text('Total do orçamento', 18, y + 4);
-    doc.text(money(orderTotal), rightEdge, y + 4, { align: 'right' });
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(9);
-    doc.text('Validade: 7 dias. Orçamento não reserva estoque.', 18, y + 14);
-    await pullLatestSnapshot();
-    await db.budgets.add({
-      companyId: activeCompanyId!,
-      number,
-      createdAt: new Date().toISOString(),
-      validUntil: new Date(Date.now() + 7 * 86400000).toISOString(),
-      clientName: selectedClient?.name ?? 'Não identificado',
+    const now = new Date();
+    const budget: Budget = {
+      companyId: activeCompanyId,
+      number: `OR-${String(Date.now()).slice(-6)}`,
+      createdAt: now.toISOString(),
+      validUntil: new Date(now.getTime() + 7 * 86400000).toISOString(),
+      clientId: selectedClient?.id,
+      clientName: selectedClient?.name ?? 'Cliente não identificado',
       items: lines,
       freightCents: freightEnabled && !freightCourtesy ? freightCents : 0,
       freightCourtesy: freightEnabled && freightCourtesy,
       totalCents: orderTotal,
       discountCents,
-    });
-    doc.save(`orcamento-${number.toLowerCase()}.pdf`);
+      payment,
+      installmentCount: payment === 'Crédito' ? installmentCount : undefined,
+    };
+    // Generate the PDF right away (still inside the click) so the browser allows the download.
+    const doc = buildOrderPdf({ storeName, city: activeCompany?.city, color: companyColor, kind: 'budget', record: budget });
+    doc.save(`orcamento-${budget.number.toLowerCase()}.pdf`);
+    await pullLatestSnapshot();
+    await db.budgets.add(budget);
     if (supabase && !(await syncCompanySnapshot())) return;
     await refresh();
-    notify(`Orçamento ${number} salvo e baixado em PDF.`);
+    notify(`Orçamento ${budget.number} salvo no histórico de ${selectedClient ? selectedClient.name : 'orçamentos'} e baixado em PDF.`);
   };
 
   const saveStockMovement = async (event: FormEvent<HTMLFormElement>) => {
@@ -1134,10 +1133,10 @@ function App() {
             {accessibleCompanies.length > 1 && <label className="mobile-company-context"><Store size={15} /><span>Empresa</span><select aria-label="Trocar empresa" value={activeCompanyId ?? ''} onChange={(event) => void changeCompany(Number(event.target.value))}>{accessibleCompanies.map((company) => <option key={company.id} value={company.id}>{company.name}</option>)}</select><ChevronDown size={14} /></label>}
             {view === 'home' && <Dashboard userName={currentUserName} sales={sales} products={activeProducts} lowStock={lowStock} todayTotal={todayTotal} todaySales={todaySales} promotionDays={promotionDays} promotionStart={promotionStart} promotionEnd={promotionEnd} onNavigate={setView} onMetricClick={(period) => { setView('sales'); setFilterSales(true); const end = new Date(); const start = new Date(); if (period === 'today') start.setHours(0, 0, 0, 0); else start.setDate(1); setSalesStart(start.toISOString().slice(0, 10)); setSalesEnd(end.toISOString().slice(0, 10)); }} />}
             {view === 'sales' && <>
-              <SalesPage products={filteredProducts} allProducts={activeProducts} clients={matchingClientOptions} cart={cart.filter((item) => !item.isGift)} total={orderTotal} query={query} clientSearch={clientSearch} selectedClient={selectedClient} payment={payment} setQuery={setQuery} setClientSearch={setClientSearch} setSelectedClient={setSelectedClient} setPayment={setPayment} addToCart={addToCart} adjustCart={adjustCart} completeSale={() => void completeSale()} onQuickClient={() => setModal('client')} />
+              <SalesPage products={filteredProducts} allProducts={activeProducts} clients={matchingClientOptions} cart={cart.filter((item) => !item.isGift)} total={orderTotal} query={query} clientSearch={clientSearch} selectedClient={selectedClient} payment={payment} setQuery={setQuery} setClientSearch={setClientSearch} setSelectedClient={setSelectedClient} setPayment={setPayment} addToCart={addToCart} adjustCart={adjustCart} completeSale={() => void completeSale()} saveBudget={() => void saveBudget()} onQuickClient={() => openClientForm(null)} />
               <SalesAdvancedPanel products={activeProducts} cart={cart} total={orderTotal} discountCents={discountCents} discountMode={discountMode} discountValue={discountValue} payment={payment} installmentCount={installmentCount} freightEnabled={freightEnabled} freightCents={freightCents} freightCourtesy={freightCourtesy} sales={sales} budgets={budgets} filterSales={filterSales} salesStart={salesStart} salesEnd={salesEnd} setDiscountMode={setDiscountMode} setDiscountValue={setDiscountValue} setInstallmentCount={setInstallmentCount} setFreightEnabled={setFreightEnabled} setFreightCents={setFreightCents} setFreightCourtesy={setFreightCourtesy} setFilterSales={setFilterSales} setSalesStart={setSalesStart} setSalesEnd={setSalesEnd} addGift={addGift} adjustGiftCart={adjustGiftCart} saveBudget={() => void saveBudget()} />
             </>}
-            {view === 'clients' && <><ClientsPage clients={filteredClients} onNew={() => setModal('client')} /><ClientHistoryBrowser clients={filteredClients} onSelect={(client) => { setSelectedHistoryClient(client); setModal('history'); }} /></>}
+            {view === 'clients' && <><ClientsPage clients={filteredClients} onNew={() => openClientForm(null)} onEdit={openClientForm} onHistory={(client) => { setSelectedHistoryClient(client); setHistoryTab('sale'); setModal('history'); }} /><ClientHistoryBrowser clients={clients} budgets={budgets} onOpen={(client, tab) => { setSelectedHistoryClient(client); setHistoryTab(tab); setModal('history'); }} onDownload={(kind, record, mode) => void downloadOrder(kind, record, mode)} /></>}
             {view === 'inventory' && <><InventoryPage products={filteredProducts} movements={movements} onNew={() => openProductForm()} onStock={openStock} /><ProductPricingEditor products={filteredProducts} onEdit={openProductForm} /></>}
             {view === 'catalog' && <CatalogPage products={activeProducts} catalogs={catalogs} storeName={storeName} onNew={() => setCatalogEditor('new')} onEdit={setCatalogEditor} onDelete={(catalog) => void deleteCatalog(catalog)} onExport={(catalog, mode) => void exportCatalog(catalog, mode)} />}
             {view === 'finance' && <><FinancePage sales={sales} /><ReceivablesPanel receivables={receivables} /></>}
@@ -1162,7 +1161,7 @@ function App() {
 
       {catalogEditor && <CatalogEditorModal catalog={catalogEditor === 'new' ? null : catalogEditor} products={activeProducts} onClose={() => setCatalogEditor(null)} onSave={saveCatalog} />}
       {editingCompanyId !== null && (() => { const company = companies.find((entry) => entry.id === editingCompanyId); return company ? <CompanyEditModal company={company} onClose={() => setEditingCompanyId(null)} onSave={async (name, city) => { await updateCompany(company.id!, { name, city }); setEditingCompanyId(null); }} /> : null; })()}
-      {modal && <ModalShell title={modal === 'product' ? editProduct ? 'Editar produto' : 'Novo produto' : modal === 'client' ? 'Novo cliente' : modal === 'history' ? `Compras de ${selectedHistoryClient?.name ?? 'cliente'}` : stockMode === 'entry' ? 'Entrada de estoque' : 'Saída de estoque'} onClose={() => { setModal(null); setStockProduct(null); setSelectedHistoryClient(null); }}>
+      {modal && <ModalShell title={modal === 'product' ? editProduct ? 'Editar produto' : 'Novo produto' : modal === 'client' ? editClient ? 'Editar cliente' : 'Novo cliente' : modal === 'history' ? `Histórico de ${selectedHistoryClient?.name ?? 'cliente'}` : stockMode === 'entry' ? 'Entrada de estoque' : 'Saída de estoque'} onClose={() => { setModal(null); setStockProduct(null); setSelectedHistoryClient(null); setEditClient(null); }}>
         {modal === 'product' && <form className="form-stack" onSubmit={(event) => void saveProduct(event)}>
           <p className="form-hint">{editProduct ? `Código ${editProduct.code} · o estoque é ajustado na tela de estoque.` : 'O código será preenchido automaticamente.'}</p>
           <label>Nome do produto<input name="name" autoFocus defaultValue={editProduct?.name ?? ''} placeholder="Ex.: Camiseta essencial" required /></label>
@@ -1175,13 +1174,13 @@ function App() {
           <input type="hidden" name="imageDataUrl" value={productPhoto} />
           <div className="form-actions"><button className="button-secondary" type="button" onClick={() => { setModal(null); setEditProduct(null); setProductPhoto(''); }}>Cancelar</button><button className="button-primary" type="submit"><Check size={16} /> Salvar produto</button></div>
         </form>}
-        {modal === 'client' && <form className="form-stack" onSubmit={(event) => void saveClient(event)}>
-          <p className="form-hint">Cadastro rápido para agilizar o atendimento.</p>
-          <label>Nome completo<input name="name" autoFocus placeholder="Nome do cliente" required /></label>
-          <label>Celular / WhatsApp<input name="phone" type="tel" placeholder="(00) 00000-0000" required /></label>
-          <div className="form-row"><label>CPF <span className="optional-label">opcional</span><input name="cpf" inputMode="numeric" placeholder="000.000.000-00" /></label><label>Endereço <span className="optional-label">opcional</span><input name="address" placeholder="Rua, número, bairro" /></label></div>
-          <label>E-mail <span className="optional-label">opcional</span><input name="email" type="email" placeholder="cliente@email.com" /></label>
-          <div className="form-actions"><button className="button-secondary" type="button" onClick={() => setModal(null)}>Cancelar</button><button className="button-primary" type="submit"><Check size={16} /> Salvar cliente</button></div>
+        {modal === 'client' && <form className="form-stack" key={editClient?.id ?? 'new'} onSubmit={(event) => void saveClient(event)}>
+          <p className="form-hint">{editClient ? 'Altere os dados e salve. O nome também é atualizado nas vendas e orçamentos deste cliente.' : 'Cadastro rápido para agilizar o atendimento.'}</p>
+          <label>Nome completo<input name="name" autoFocus defaultValue={editClient?.name ?? ''} placeholder="Nome do cliente" required /></label>
+          <label>Celular / WhatsApp<input name="phone" type="tel" defaultValue={editClient?.phone ?? ''} placeholder="(00) 00000-0000" required /></label>
+          <div className="form-row"><label>CPF <span className="optional-label">opcional</span><input name="cpf" inputMode="numeric" defaultValue={editClient?.cpf ?? ''} placeholder="000.000.000-00" /></label><label>Endereço <span className="optional-label">opcional</span><input name="address" defaultValue={editClient?.address ?? ''} placeholder="Rua, número, bairro" /></label></div>
+          <label>E-mail <span className="optional-label">opcional</span><input name="email" type="email" defaultValue={editClient?.email ?? ''} placeholder="cliente@email.com" /></label>
+          <div className="form-actions"><button className="button-secondary" type="button" onClick={() => { setModal(null); setEditClient(null); }}>Cancelar</button><button className="button-primary" type="submit"><Check size={16} /> Salvar cliente</button></div>
         </form>}
         {modal === 'stock' && <form className="form-stack" onSubmit={(event) => void saveStockMovement(event)}>
           <div className="stock-product-summary"><span className="product-glyph"><Package size={20} /></span><span><strong>{stockProduct?.name}</strong><small>Saldo atual: {stockProduct?.stock ?? 0} un.</small></span></div>
@@ -1189,7 +1188,7 @@ function App() {
           <label>Motivo<input name="reason" placeholder={stockMode === 'entry' ? 'Ex.: Compra do fornecedor' : 'Ex.: Ajuste de inventário'} required /></label>
           <div className="form-actions"><button className="button-secondary" type="button" onClick={() => setModal(null)}>Cancelar</button><button className="button-primary" type="submit"><Check size={16} /> Registrar</button></div>
         </form>}
-        {modal === 'history' && selectedHistoryClient && <ClientHistory client={selectedHistoryClient} sales={clientSales} />}
+        {modal === 'history' && selectedHistoryClient && <ClientHistory client={selectedHistoryClient} sales={clientSales} budgets={clientBudgets} tab={historyTab} setTab={setHistoryTab} onDownload={(kind, record, mode) => void downloadOrder(kind, record, mode)} onDownloadAll={(kind) => void downloadClientHistory(kind)} />}
       </ModalShell>}
 
       {showInstallHelp && <ModalShell title="Instalar VendaFácil" onClose={() => setShowInstallHelp(false)}>
@@ -1258,8 +1257,8 @@ function MetricCard({ label, value, change, icon: Icon, accent, trend, onClick }
   return <button className="metric-card" type="button" onClick={onClick}><span className="metric-top"><span>{label}</span><span className={`metric-icon ${accent}`}><Icon size={18} /></span></span><strong className="metric-value">{value}</strong><span className="metric-foot"><span className={trend ? 'metric-change positive' : 'metric-change'}>{trend ? <ArrowUpRight size={13} /> : null}{change}</span></span></button>;
 }
 
-function SalesPage({ products, allProducts, clients, cart, total, query, clientSearch, selectedClient, payment, setQuery, setClientSearch, setSelectedClient, setPayment, addToCart, adjustCart, completeSale, onQuickClient }: {
-  products: Product[]; allProducts: Product[]; clients: Client[]; cart: { productId: number; quantity: number }[]; total: number; query: string; clientSearch: string; selectedClient: Client | null; payment: string; setQuery: (value: string) => void; setClientSearch: (value: string) => void; setSelectedClient: (client: Client | null) => void; setPayment: (value: string) => void; addToCart: (product: Product) => void; adjustCart: (productId: number, amount: number) => void; completeSale: () => void; onQuickClient: () => void;
+function SalesPage({ products, allProducts, clients, cart, total, query, clientSearch, selectedClient, payment, setQuery, setClientSearch, setSelectedClient, setPayment, addToCart, adjustCart, completeSale, saveBudget, onQuickClient }: {
+  products: Product[]; allProducts: Product[]; clients: Client[]; cart: { productId: number; quantity: number }[]; total: number; query: string; clientSearch: string; selectedClient: Client | null; payment: string; setQuery: (value: string) => void; setClientSearch: (value: string) => void; setSelectedClient: (client: Client | null) => void; setPayment: (value: string) => void; addToCart: (product: Product) => void; adjustCart: (productId: number, amount: number) => void; completeSale: () => void; saveBudget: () => void; onQuickClient: () => void;
 }) {
   const shownProducts = query ? products : allProducts.slice(0, 5);
   const [clientOpen, setClientOpen] = useState(false);
@@ -1269,12 +1268,12 @@ function SalesPage({ products, allProducts, clients, cart, total, query, clientS
       <section className="panel sale-products-panel"><div className="sale-section-heading"><span className="step-number">02</span><div><h3>Produtos</h3><p>Busque, selecione ou use o leitor</p></div><span className="keyboard-shortcut"><kbd>F3</kbd> Buscar produto</span></div><div className="product-lookup"><Search size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Nome, código ou código de barras" /><button type="button" aria-label="Leitor de código de barras" onClick={() => document.querySelector<HTMLInputElement>('.product-lookup input')?.focus()}><Smartphone size={17} /></button></div><div className="quick-products-heading"><span>{query ? 'RESULTADOS' : 'ADICIONAR RAPIDAMENTE'}</span><small>{shownProducts.length} produtos</small></div><div className="quick-product-grid">{shownProducts.map((product, index) => <button key={product.id} className="quick-product" type="button" onClick={() => addToCart(product)} disabled={product.stock === 0}><span className={`product-tile tile-${index % 5}`}><Package size={21} /><small>{product.category}</small></span><span className="quick-product-info"><strong>{product.name}</strong><small>{product.stock > 0 ? `${product.stock} disponíveis` : 'Sem estoque'}</small><b>{money(product.priceCents)}</b></span><span className="add-product"><Plus size={16} /></span></button>)}{!shownProducts.length && <div className="no-results">Nenhum produto encontrado.</div>}</div></section>
       <section className="panel cart-panel"><div className="sale-section-heading"><span className="step-number">03</span><div><h3>Itens da venda</h3><p>{cart.reduce((sum, item) => sum + item.quantity, 0)} unidades</p></div><button className="text-action compact" type="button" onClick={() => setQuery('')}>Limpar busca</button></div>{cart.length ? <div className="cart-lines">{cart.map((item) => { const product = allProducts.find((entry) => entry.id === item.productId); if (!product) return null; return <div className="cart-line" key={item.productId}><span className="cart-product-icon"><Package size={18} /></span><span className="cart-product-name"><strong>{product.name}</strong><small>{product.code} · {money(product.priceCents)} / un.</small></span><div className="quantity-control"><button type="button" aria-label="Diminuir quantidade" onClick={() => adjustCart(item.productId, -1)}><Minus size={13} /></button><strong>{item.quantity}</strong><button type="button" aria-label="Aumentar quantidade" onClick={() => adjustCart(item.productId, 1)}><Plus size={13} /></button></div><strong className="cart-line-total">{money(product.priceCents * item.quantity)}</strong></div>; })}</div> : <EmptyState icon={ShoppingCart} title="Sua venda começa aqui" text="Escolha um produto acima para adicionar à venda." />}</section>
     </div>
-    <aside className="panel sale-summary"><div className="summary-heading"><span className="section-kicker">RESUMO DO PEDIDO</span><span className="live-dot"><i /> Em andamento</span></div><div className="summary-count"><span>{cart.reduce((sum, item) => sum + item.quantity, 0)} itens</span><span>{money(total)}</span></div><div className="summary-separator" /><div className="summary-total"><span>Total a pagar</span><strong>{money(total)}</strong></div><label className="payment-label">Forma de pagamento</label><div className="payment-options">{['Pix', 'Dinheiro', 'Débito', 'Crédito'].map((option) => <button type="button" key={option} onClick={() => setPayment(option)} className={payment === option ? 'payment-option active' : 'payment-option'}>{option}</button>)}</div>{payment === 'Dinheiro' && <label className="received-field">Valor recebido<input type="number" min="0" step="0.01" placeholder="0,00" /></label>}<div className="summary-note"><Check size={15} /><span>O estoque é atualizado ao finalizar a venda.</span></div><button className="finish-sale-button" type="button" onClick={completeSale} disabled={!cart.length}>Finalizar venda <span>F9</span></button><button className="budget-button" type="button" onClick={() => window.alert('Orçamentos estarão disponíveis em uma próxima fase.')}>Salvar como orçamento</button><div className="secure-note"><span className="secure-mark"><Check size={12} /></span>Os dados ficam salvos neste dispositivo</div></aside>
+    <aside className="panel sale-summary"><div className="summary-heading"><span className="section-kicker">RESUMO DO PEDIDO</span><span className="live-dot"><i /> Em andamento</span></div><div className="summary-count"><span>{cart.reduce((sum, item) => sum + item.quantity, 0)} itens</span><span>{money(total)}</span></div><div className="summary-separator" /><div className="summary-total"><span>Total a pagar</span><strong>{money(total)}</strong></div><label className="payment-label">Forma de pagamento</label><div className="payment-options">{['Pix', 'Dinheiro', 'Débito', 'Crédito'].map((option) => <button type="button" key={option} onClick={() => setPayment(option)} className={payment === option ? 'payment-option active' : 'payment-option'}>{option}</button>)}</div>{payment === 'Dinheiro' && <label className="received-field">Valor recebido<input type="number" min="0" step="0.01" placeholder="0,00" /></label>}<div className="summary-note"><Check size={15} /><span>O estoque é atualizado ao finalizar a venda.</span></div><button className="finish-sale-button" type="button" onClick={completeSale} disabled={!cart.length}>Finalizar venda <span>F9</span></button><button className="budget-button" type="button" onClick={saveBudget} disabled={!cart.length}><FileText size={15} /> Salvar orçamento e gerar PDF</button><div className="secure-note"><span className="secure-mark"><Check size={12} /></span>Orçamento fica salvo no histórico do cliente</div></aside>
   </div>;
 }
 
-function ClientsPage({ clients, onNew }: { clients: Client[]; onNew: () => void }) {
-  return <><PageIntro eyebrow="RELACIONAMENTO" title="Seus clientes, sempre por perto." description={`${clients.length} clientes cadastrados neste dispositivo.`} action={<button className="button-primary" type="button" onClick={onNew}><Plus size={17} /> Novo cliente</button>} /><div className="panel table-panel"><div className="table-toolbar"><div><strong>Lista de clientes</strong><span>Informações de contato e relacionamento</span></div><button className="button-secondary" type="button"><CalendarDays size={15} /> Recentes</button></div>{clients.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>Cliente</th><th>WhatsApp</th><th>E-mail</th><th>Status</th><th></th></tr></thead><tbody>{clients.map((client) => <tr key={client.id}><td><div className="table-person"><span className="client-avatar mini">{client.name.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><strong>{client.name}</strong></div></td><td>{client.phone}</td><td>{client.email ?? '—'}</td><td><span className="tag-status"><i /> Ativo</span></td><td><button className="row-action" aria-label={`Abrir ${client.name}`} type="button"><ArrowRight size={16} /></button></td></tr>)}</tbody></table></div> : <EmptyState icon={UsersRound} title="Nenhum cliente encontrado" text="Cadastre seu primeiro cliente para começar." />}</div></>;
+function ClientsPage({ clients, onNew, onEdit, onHistory }: { clients: Client[]; onNew: () => void; onEdit: (client: Client) => void; onHistory: (client: Client) => void }) {
+  return <><PageIntro eyebrow="RELACIONAMENTO" title="Seus clientes, sempre por perto." description={`${clients.length} ${clients.length === 1 ? 'cliente cadastrado' : 'clientes cadastrados'}.`} action={<button className="button-primary" type="button" onClick={onNew}><Plus size={17} /> Novo cliente</button>} /><div className="panel table-panel"><div className="table-toolbar"><div><strong>Lista de clientes</strong><span>Informações de contato e relacionamento</span></div><button className="button-secondary" type="button"><CalendarDays size={15} /> Recentes</button></div>{clients.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>Cliente</th><th>WhatsApp</th><th>E-mail</th><th>Status</th><th></th></tr></thead><tbody>{clients.map((client) => <tr key={client.id}><td><div className="table-person"><span className="client-avatar mini">{client.name.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><strong>{client.name}</strong></div></td><td>{client.phone}</td><td>{client.email ?? '—'}</td><td><span className="tag-status"><i /> Ativo</span></td><td><div className="row-buttons-inline"><button className="row-action" title="Editar cliente" aria-label={`Editar ${client.name}`} type="button" onClick={() => onEdit(client)}><Pencil size={14} /></button><button className="row-action" title="Histórico" aria-label={`Histórico de ${client.name}`} type="button" onClick={() => onHistory(client)}><History size={14} /></button></div></td></tr>)}</tbody></table></div> : <EmptyState icon={UsersRound} title="Nenhum cliente encontrado" text="Cadastre seu primeiro cliente para começar." />}</div></>;
 }
 
 function InventoryPage({ products, movements, onNew, onStock }: { products: Product[]; movements: StockMovement[]; onNew: () => void; onStock: (product: Product, mode: 'entry' | 'adjustment') => void }) {
@@ -1613,20 +1612,258 @@ function SalesAdvancedPanel({ products, cart, total, discountCents, discountMode
       <div className="advanced-option"><label className="switch-row"><input type="checkbox" checked={freightEnabled} onChange={(event) => setFreightEnabled(event.target.checked)} /><span className="switch-visual" /><span className="option-icon delivery"><Truck size={16} /></span><span><strong>Adicionar frete</strong><small>Opcional · {freightCourtesy ? 'cortesia' : 'pago pelo cliente'}</small></span></label>{freightEnabled && <div className="advanced-inline freight-fields"><label>Valor do frete<input type="number" min="0" step="0.01" value={(freightCents / 100).toFixed(2)} onChange={(event) => setFreightCents(Math.round(Number(event.target.value || 0) * 100))} /></label><label>Pagamento<select value={freightCourtesy ? 'courtesy' : 'customer'} onChange={(event) => setFreightCourtesy(event.target.value === 'courtesy')}><option value="customer">Pago pelo cliente</option><option value="courtesy">Cortesia</option></select></label></div>}</div>
       {payment === 'Crédito' && <div className="advanced-option"><div className="advanced-option-title"><span className="option-icon credit"><CreditCard size={16} /></span><div><strong>Parcelamento no crédito</strong><small>As parcelas serão lançadas em Contas a receber.</small></div></div><label className="installment-field">Quantidade de parcelas<input type="number" min="1" max="12" value={installmentCount} onChange={(event) => setInstallmentCount(Math.min(12, Math.max(1, Number(event.target.value))))} /></label><div className="installment-preview">{installmentCount} {installmentCount === 1 ? 'parcela' : 'parcelas'} de aproximadamente <strong>{money(Math.ceil(total / installmentCount))}</strong></div></div>}
       <div className="advanced-total"><span>Total do pedido {freightEnabled && freightCourtesy ? '· frete cortesia' : ''}</span><strong>{money(total)}</strong></div>
-      <button className="button-primary budget-download" type="button" disabled={!cart.length} onClick={saveBudget}><FileText size={16} /> Salvar orçamento e baixar PDF</button>
+      <button className="button-primary budget-download" type="button" disabled={!cart.length} onClick={saveBudget}><FileText size={16} /> Salvar orçamento e gerar PDF</button>
     </div>
     <div className="panel sales-records-panel"><div className="panel-heading"><div><span className="section-kicker">HISTÓRICO</span><h3>Vendas registradas</h3></div><button className="text-action compact" type="button" onClick={() => setFilterSales(!filterSales)}>{filterSales ? 'Limpar filtro' : 'Filtrar período'}</button></div>{filterSales && <div className="date-filter"><label>De<input type="date" value={salesStart} onChange={(event) => setSalesStart(event.target.value)} /></label><label>Até<input type="date" value={salesEnd} onChange={(event) => setSalesEnd(event.target.value)} /></label></div>}{visibleSales.length ? <div className="records-list">{visibleSales.map((sale) => <div className="record-row" key={sale.id}><span className="record-icon"><ShoppingBag size={16} /></span><span><strong>{sale.number}</strong><small>{sale.clientName} · {dateShort(sale.createdAt)} · {sale.items.reduce((sum, item) => sum + item.quantity, 0)} itens</small></span><strong>{money(sale.totalCents)}</strong></div>)}</div> : <EmptyState icon={ShoppingBag} title="Sem vendas neste período" text="Ajuste as datas ou finalize uma venda." />}{budgets.length > 0 && <div className="budget-history"><strong>Orçamentos recentes</strong>{budgets.slice(0, 3).map((budget) => <span key={budget.id}>{budget.number} · {budget.clientName} · {money(budget.totalCents)}</span>)}</div>}</div>
   </section>;
 }
 
-function ClientHistoryBrowser({ clients, onSelect }: { clients: Client[]; onSelect: (client: Client) => void }) {
+type OrderKind = 'sale' | 'budget';
+type OrderRecord = Sale | Budget;
+type PdfMode = 'share' | 'download';
+
+const isBudget = (record: OrderRecord): record is Budget => 'validUntil' in record;
+
+function ClientHistoryBrowser({ clients, budgets, onOpen, onDownload }: {
+  clients: Client[];
+  budgets: Budget[];
+  onOpen: (client: Client, tab: OrderKind) => void;
+  onDownload: (kind: OrderKind, record: OrderRecord, mode: PdfMode) => void;
+}) {
   const [clientId, setClientId] = useState('');
-  return <div className="panel history-browser"><div><span className="section-kicker">PERFIL DO CLIENTE</span><h3>Histórico de compras</h3><p>Consulte datas, quantidades e valores das compras por cliente.</p></div><div className="history-picker"><select aria-label="Selecionar cliente para consultar o histórico" value={clientId} onChange={(event) => setClientId(event.target.value)}><option value="">Selecione um cliente</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select><button className="button-secondary" type="button" disabled={!clientId} onClick={() => { const client = clients.find((entry) => entry.id === Number(clientId)); if (client) onSelect(client); }}><History size={15} /> Ver histórico</button></div></div>;
+  const [budgetClient, setBudgetClient] = useState('');
+  const [expanded, setExpanded] = useState<number | null>(null);
+  const canShare = canShareFiles();
+  const selected = clients.find((entry) => entry.id === Number(clientId));
+  const filteredBudgets = budgets.filter((budget) => !budgetClient || String(budget.clientId ?? '') === budgetClient || (!budget.clientId && budget.clientName === clients.find((client) => String(client.id) === budgetClient)?.name));
+
+  return <>
+    <div className="panel history-browser"><div><span className="section-kicker">PERFIL DO CLIENTE</span><h3>Histórico do cliente</h3><p>Consulte as compras e os orçamentos de cada cliente, com itens, valores e PDF.</p></div><div className="history-picker"><select aria-label="Selecionar cliente para consultar o histórico" value={clientId} onChange={(event) => setClientId(event.target.value)}><option value="">Selecione um cliente</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select><button className="button-secondary" type="button" disabled={!selected} onClick={() => selected && onOpen(selected, 'sale')}><History size={15} /> Compras</button><button className="button-secondary" type="button" disabled={!selected} onClick={() => selected && onOpen(selected, 'budget')}><FileText size={15} /> Orçamentos</button></div></div>
+
+    <div className="panel table-panel budget-history-panel">
+      <div className="table-toolbar"><div><strong>Histórico de orçamentos</strong><span>{budgets.length} {budgets.length === 1 ? 'orçamento salvo' : 'orçamentos salvos'}</span></div><select className="form-select compact" aria-label="Filtrar orçamentos por cliente" value={budgetClient} onChange={(event) => setBudgetClient(event.target.value)}><option value="">Todos os clientes</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select></div>
+      {filteredBudgets.length ? <div className="order-list">{filteredBudgets.map((budget) => <OrderCard key={budget.id} kind="budget" record={budget} expanded={expanded === budget.id} onToggle={() => setExpanded(expanded === budget.id ? null : budget.id!)} canShare={canShare} onDownload={onDownload} showClient />)}</div> : <EmptyState icon={FileText} title="Nenhum orçamento" text="Na tela de Vendas, monte o pedido e toque em “Salvar como orçamento”." />}
+    </div>
+  </>;
 }
 
-function ClientHistory({ client, sales }: { client: Client; sales: Sale[] }) {
-  const total = sales.reduce((sum, sale) => sum + sale.totalCents, 0);
-  return <div className="client-history-content"><div className="client-history-summary"><div><span>Total comprado</span><strong>{money(total)}</strong></div><div><span>Compras</span><strong>{sales.length}</strong></div><div><span>Itens</span><strong>{sales.reduce((sum, sale) => sum + sale.items.reduce((items, item) => items + item.quantity, 0), 0)}</strong></div></div><div className="client-contact-details"><span>{client.cpf ? `CPF ${client.cpf}` : 'CPF não informado'}</span><span>{client.address ?? 'Endereço não informado'}</span><span>{client.phone}</span></div>{sales.length ? <div className="purchase-history-list">{sales.map((sale) => <article key={sale.id}><div><strong>{sale.number}</strong><span>{dateLong(sale.createdAt)}</span></div><div>{sale.items.reduce((sum, item) => sum + item.quantity, 0)} itens</div><strong>{money(sale.totalCents)}</strong><small>{sale.items.map((item) => `${item.name}${item.isGift ? ' (brinde)' : ''} × ${item.quantity}`).join(', ')}</small></article>)}</div> : <EmptyState icon={History} title="Sem compras registradas" text="As vendas vinculadas a este cliente aparecerão aqui." />}</div>;
+function OrderCard({ kind, record, expanded, onToggle, canShare, onDownload, showClient }: {
+  kind: OrderKind; record: OrderRecord; expanded: boolean; onToggle: () => void; canShare: boolean; onDownload: (kind: OrderKind, record: OrderRecord, mode: PdfMode) => void; showClient?: boolean;
+}) {
+  const itemsCount = record.items.reduce((sum, item) => sum + item.quantity, 0);
+  const expired = isBudget(record) && new Date(record.validUntil) < new Date();
+  return <article className={expanded ? 'order-card expanded' : 'order-card'}>
+    <button className="order-card-main" type="button" onClick={onToggle} aria-expanded={expanded}>
+      <span className={kind === 'sale' ? 'record-icon' : 'record-icon budget'}>{kind === 'sale' ? <ShoppingBag size={16} /> : <FileText size={16} />}</span>
+      <span className="order-card-title"><strong>{record.number}</strong><small>{showClient ? `${record.clientName} · ` : ''}{dateShort(record.createdAt)} · {itemsCount} {itemsCount === 1 ? 'item' : 'itens'}{isBudget(record) ? ` · ${expired ? 'vencido' : `válido até ${dateShort(record.validUntil)}`}` : ''}</small></span>
+      <strong className="order-card-total">{money(record.totalCents)}</strong>
+      <ChevronDown size={15} className="order-card-chevron" />
+    </button>
+    {expanded && <div className="order-card-details">
+      <table className="order-items"><thead><tr><th>Produto</th><th>Qtd.</th><th className="align-right">Unitário</th><th className="align-right">Subtotal</th></tr></thead><tbody>{record.items.map((item, index) => <tr key={`${item.productId}-${index}`}><td>{item.name}{item.isGift ? ' (brinde)' : ''}</td><td>{item.quantity}</td><td className="align-right">{money(item.unitPriceCents)}</td><td className="align-right">{money(item.unitPriceCents * item.quantity)}</td></tr>)}</tbody></table>
+      <div className="order-card-facts">
+        {(record.discountCents ?? 0) > 0 && <span>Desconto: <strong>- {money(record.discountCents ?? 0)}</strong></span>}
+        {(record.freightCourtesy || (record.freightCents ?? 0) > 0) && <span>Frete: <strong>{record.freightCourtesy ? 'cortesia' : money(record.freightCents ?? 0)}</strong></span>}
+        {record.payment && <span>Pagamento: <strong>{record.payment}{record.installmentCount && record.installmentCount > 1 ? ` em ${record.installmentCount}x` : ''}</strong></span>}
+        <span>Data: <strong>{dateLong(record.createdAt)}</strong></span>
+      </div>
+      <div className="catalog-actions">
+        {canShare && <button className="button-primary" type="button" onClick={() => onDownload(kind, record, 'share')}><Share2 size={14} /> Enviar PDF</button>}
+        <button className={canShare ? 'button-secondary' : 'button-primary'} type="button" onClick={() => onDownload(kind, record, 'download')}><Download size={14} /> Baixar PDF</button>
+      </div>
+    </div>}
+  </article>;
+}
+
+function ClientHistory({ client, sales, budgets, tab, setTab, onDownload, onDownloadAll }: {
+  client: Client; sales: Sale[]; budgets: Budget[]; tab: OrderKind; setTab: (tab: OrderKind) => void;
+  onDownload: (kind: OrderKind, record: OrderRecord, mode: PdfMode) => void;
+  onDownloadAll: (kind: OrderKind) => void;
+}) {
+  const [expanded, setExpanded] = useState<number | null>(null);
+  const canShare = canShareFiles();
+  const records: OrderRecord[] = tab === 'sale' ? sales : budgets;
+  const total = records.reduce((sum, record) => sum + record.totalCents, 0);
+  const items = records.reduce((sum, record) => sum + record.items.reduce((count, item) => count + item.quantity, 0), 0);
+  return <div className="client-history-content">
+    <div className="history-tabs" role="tablist">
+      <button type="button" role="tab" aria-selected={tab === 'sale'} className={tab === 'sale' ? 'active' : ''} onClick={() => { setTab('sale'); setExpanded(null); }}><ShoppingBag size={14} /> Compras ({sales.length})</button>
+      <button type="button" role="tab" aria-selected={tab === 'budget'} className={tab === 'budget' ? 'active' : ''} onClick={() => { setTab('budget'); setExpanded(null); }}><FileText size={14} /> Orçamentos ({budgets.length})</button>
+    </div>
+    <div className="client-history-summary"><div><span>{tab === 'sale' ? 'Total comprado' : 'Total orçado'}</span><strong>{money(total)}</strong></div><div><span>{tab === 'sale' ? 'Compras' : 'Orçamentos'}</span><strong>{records.length}</strong></div><div><span>Itens</span><strong>{items}</strong></div></div>
+    <div className="client-contact-details"><span>{client.phone}</span>{client.email && <span>{client.email}</span>}<span>{client.cpf ? `CPF ${client.cpf}` : 'CPF não informado'}</span><span>{client.address ?? 'Endereço não informado'}</span></div>
+    {records.length ? <>
+      <div className="order-list">{records.map((record) => <OrderCard key={record.id} kind={tab} record={record} expanded={expanded === record.id} onToggle={() => setExpanded(expanded === record.id ? null : record.id!)} canShare={canShare} onDownload={onDownload} />)}</div>
+      <button className="button-secondary full-button" type="button" onClick={() => onDownloadAll(tab)}><Download size={15} /> Baixar histórico de {tab === 'sale' ? 'compras' : 'orçamentos'} (PDF)</button>
+    </> : <EmptyState icon={tab === 'sale' ? History : FileText} title={tab === 'sale' ? 'Sem compras registradas' : 'Sem orçamentos'} text={tab === 'sale' ? 'As vendas vinculadas a este cliente aparecerão aqui.' : 'Orçamentos salvos para este cliente aparecerão aqui.'} />}
+  </div>;
+}
+
+async function deliverPdf(doc: jsPDF, fileName: string, title: string, mode: PdfMode) {
+  if (mode === 'share') {
+    const file = new File([doc.output('blob')], fileName, { type: 'application/pdf' });
+    try {
+      if (navigator.canShare?.({ files: [file] })) {
+        await navigator.share({ files: [file], title });
+        return 'shared' as const;
+      }
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return 'cancelled' as const;
+    }
+  }
+  doc.save(fileName);
+  return 'downloaded' as const;
+}
+
+function pdfHeader(doc: jsPDF, storeName: string, city: string | undefined, color: string, title: string, subtitle?: string) {
+  const [r, g, b] = hexToRgb(color);
+  doc.setFillColor(r, g, b);
+  doc.rect(0, 0, 210, 34, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(18);
+  doc.text(pdfText(storeName), 16, 15);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(11);
+  doc.text(pdfText(title), 16, 24);
+  doc.setFontSize(8.5);
+  const right = [city, subtitle].filter(Boolean).join(' · ');
+  if (right) doc.text(pdfText(right), 194, 24, { align: 'right' });
+  doc.setTextColor(35, 48, 41);
+}
+
+function pdfFooter(doc: jsPDF, text: string) {
+  const pages = doc.getNumberOfPages();
+  for (let page = 1; page <= pages; page += 1) {
+    doc.setPage(page);
+    doc.setDrawColor(225, 230, 226);
+    doc.line(16, 284, 194, 284);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(130, 140, 134);
+    doc.text(pdfText(text), 16, 289);
+    doc.text(`${page}/${pages}`, 194, 289, { align: 'right' });
+  }
+}
+
+function buildOrderPdf({ storeName, city, color, kind, record }: { storeName: string; city?: string; color: string; kind: OrderKind; record: OrderRecord }) {
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const [r, g, b] = hexToRgb(color);
+  pdfHeader(doc, storeName, city, color, `${kind === 'sale' ? 'Comprovante de venda' : 'Orçamento'} ${record.number}`);
+
+  let y = 46;
+  doc.setFontSize(9);
+  const facts: [string, string][] = [
+    ['Cliente', record.clientName],
+    ['Data', dateLong(record.createdAt)],
+  ];
+  if (isBudget(record)) facts.push(['Válido até', dateLong(record.validUntil)]);
+  if (record.payment) facts.push(['Pagamento', `${record.payment}${record.installmentCount && record.installmentCount > 1 ? ` em ${record.installmentCount}x` : ''}`]);
+  facts.forEach(([label, value], index) => {
+    const x = index % 2 === 0 ? 16 : 110;
+    if (index > 0 && index % 2 === 0) y += 7;
+    doc.setFont('helvetica', 'normal'); doc.setTextColor(120, 132, 125); doc.text(pdfText(label), x, y);
+    doc.setFont('helvetica', 'bold'); doc.setTextColor(35, 48, 41); doc.text(pdfText(value), x + 22, y, { maxWidth: 70 });
+  });
+
+  y += 12;
+  const drawTableHead = () => {
+    doc.setFillColor(r, g, b);
+    doc.rect(16, y - 5, 178, 8, 'F');
+    doc.setTextColor(255, 255, 255);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.text('Produto', 19, y);
+    doc.text('Qtd.', 118, y, { align: 'right' });
+    doc.text('Unitário', 152, y, { align: 'right' });
+    doc.text('Subtotal', 191, y, { align: 'right' });
+    y += 8;
+  };
+  drawTableHead();
+  doc.setFont('helvetica', 'normal');
+  record.items.forEach((item, index) => {
+    const lines = doc.splitTextToSize(pdfText(`${item.name}${item.isGift ? ' (brinde)' : ''}`), 86) as string[];
+    const rowHeight = Math.max(7, lines.length * 4.2 + 3);
+    if (y + rowHeight > 270) { doc.addPage(); y = 20; drawTableHead(); doc.setFont('helvetica', 'normal'); }
+    if (index % 2 === 1) { doc.setFillColor(246, 248, 246); doc.rect(16, y - 4.5, 178, rowHeight, 'F'); }
+    doc.setTextColor(35, 48, 41);
+    doc.setFontSize(8.5);
+    doc.text(lines, 19, y);
+    doc.text(String(item.quantity), 118, y, { align: 'right' });
+    doc.text(pdfText(money(item.unitPriceCents)), 152, y, { align: 'right' });
+    doc.text(pdfText(money(item.unitPriceCents * item.quantity)), 191, y, { align: 'right' });
+    y += rowHeight;
+  });
+
+  const subtotal = record.items.reduce((sum, item) => sum + item.unitPriceCents * item.quantity, 0);
+  const totals: [string, string][] = [['Subtotal dos produtos', money(subtotal)]];
+  if ((record.discountCents ?? 0) > 0) totals.push(['Desconto', `- ${money(record.discountCents ?? 0)}`]);
+  if (record.freightCourtesy) totals.push(['Frete', 'Cortesia']);
+  else if ((record.freightCents ?? 0) > 0) totals.push(['Frete', money(record.freightCents ?? 0)]);
+  if (y + 12 + totals.length * 6 > 270) { doc.addPage(); y = 20; }
+  y += 4;
+  doc.setDrawColor(225, 230, 226);
+  doc.line(110, y, 194, y);
+  y += 6;
+  doc.setFontSize(9);
+  totals.forEach(([label, value]) => {
+    doc.setFont('helvetica', 'normal'); doc.setTextColor(95, 108, 100);
+    doc.text(pdfText(label), 112, y);
+    doc.text(pdfText(value), 191, y, { align: 'right' });
+    y += 6;
+  });
+  doc.setFillColor(r, g, b);
+  doc.roundedRect(110, y - 4, 84, 11, 2, 2, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.text(kind === 'sale' ? 'Total pago' : 'Total do orçamento', 113, y + 3);
+  doc.text(pdfText(money(record.totalCents)), 191, y + 3, { align: 'right' });
+
+  pdfFooter(doc, kind === 'sale'
+    ? `${storeName} · obrigado pela preferência!`
+    : `${storeName} · orçamento válido até ${dateShort((record as Budget).validUntil)} · não reserva estoque`);
+  return doc;
+}
+
+function buildHistoryPdf({ storeName, city, color, client, kind, records }: { storeName: string; city?: string; color: string; client: Client; kind: OrderKind; records: OrderRecord[] }) {
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const [r, g, b] = hexToRgb(color);
+  pdfHeader(doc, storeName, city, color, `${kind === 'sale' ? 'Histórico de compras' : 'Histórico de orçamentos'} · ${client.name}`, `gerado em ${dateShort(new Date().toISOString())}`);
+  let y = 45;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.setTextColor(95, 108, 100);
+  doc.text(pdfText([client.phone, client.email, client.cpf ? `CPF ${client.cpf}` : '', client.address].filter(Boolean).join(' · ')), 16, y, { maxWidth: 178 });
+  y += 10;
+  records.forEach((record) => {
+    const itemsText = record.items.map((item) => `${item.name}${item.isGift ? ' (brinde)' : ''} x${item.quantity}`).join(', ');
+    const itemLines = doc.splitTextToSize(pdfText(itemsText), 170) as string[];
+    const blockHeight = 9 + itemLines.length * 4 + 4;
+    if (y + blockHeight > 272) { doc.addPage(); y = 20; }
+    doc.setDrawColor(228, 233, 228);
+    doc.setFillColor(248, 249, 247);
+    doc.roundedRect(16, y - 5, 178, blockHeight, 2, 2, 'FD');
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(9.5); doc.setTextColor(35, 48, 41);
+    doc.text(pdfText(record.number), 19, y);
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(8.5); doc.setTextColor(110, 122, 115);
+    const meta = `${dateShort(record.createdAt)}${record.payment ? ` · ${record.payment}` : ''}${isBudget(record) ? ` · válido até ${dateShort(record.validUntil)}` : ''}`;
+    doc.text(pdfText(meta), 50, y);
+    doc.setFont('helvetica', 'bold'); doc.setTextColor(r, g, b);
+    doc.text(pdfText(money(record.totalCents)), 191, y, { align: 'right' });
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(80, 92, 86);
+    doc.text(itemLines, 19, y + 6);
+    y += blockHeight + 4;
+  });
+  const total = records.reduce((sum, record) => sum + record.totalCents, 0);
+  if (y > 262) { doc.addPage(); y = 20; }
+  doc.setFillColor(r, g, b);
+  doc.roundedRect(110, y, 84, 11, 2, 2, 'F');
+  doc.setTextColor(255, 255, 255); doc.setFont('helvetica', 'bold'); doc.setFontSize(10.5);
+  doc.text(pdfText(`${records.length} ${kind === 'sale' ? (records.length === 1 ? 'compra' : 'compras') : (records.length === 1 ? 'orçamento' : 'orçamentos')}`), 113, y + 7);
+  doc.text(pdfText(money(total)), 191, y + 7, { align: 'right' });
+  pdfFooter(doc, `${storeName} · ${client.name}`);
+  return doc;
 }
 
 function ProductPricingEditor({ products, onEdit }: { products: Product[]; onEdit: (product: Product) => void }) {

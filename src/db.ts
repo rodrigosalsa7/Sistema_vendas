@@ -76,6 +76,9 @@ export interface Budget {
   freightCourtesy: boolean;
   totalCents: number;
   discountCents?: number;
+  clientId?: number;
+  payment?: string;
+  installmentCount?: number;
 }
 
 export interface StockMovement {
