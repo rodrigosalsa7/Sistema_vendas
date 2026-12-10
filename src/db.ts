@@ -90,6 +90,7 @@ export interface StockMovement {
 
 export interface Company {
   id?: number;
+  remoteId?: string;
   name: string;
   city?: string;
   createdAt: string;
@@ -100,6 +101,7 @@ export type AccountStatus = 'pending' | 'active' | 'disabled';
 
 export interface UserAccount {
   id?: number;
+  remoteId?: string;
   name: string;
   email: string;
   role: AccountRole;
@@ -109,6 +111,7 @@ export interface UserAccount {
 
 export interface CompanyMembership {
   userId: number;
+  remoteUserId?: string;
   companyId: number;
 }
 
@@ -160,6 +163,17 @@ class SalesDatabase extends Dexie {
           record.companyId = companyId as number;
         });
       }
+    });
+    this.version(4).stores({
+      products: '++id, companyId, code, name, category, active, [companyId+code]',
+      clients: '++id, companyId, name, phone, active',
+      sales: '++id, companyId, number, createdAt, clientId',
+      movements: '++id, companyId, productId, createdAt, kind',
+      receivables: '++id, companyId, saleId, dueDate, status',
+      budgets: '++id, companyId, number, createdAt, validUntil',
+      companies: '++id, remoteId, name',
+      userAccounts: '++id, remoteId, email, role, status',
+      memberships: '&[userId+companyId], userId, companyId, remoteUserId',
     });
   }
 }

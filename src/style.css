@@ -744,3 +744,28 @@ html[data-theme="dark"] .company-access-fieldset label { color: #d3dcda; }
   html[data-theme="dark"] .mobile-company-context { background: #232a30; border-color: #3d484e; color: #dce2e5; }
   html[data-theme="dark"] .mobile-company-context select { color: #dce9df; }
 }
+
+.auth-page { min-height: 100dvh; display: grid; place-items: center; padding: 22px; background: radial-gradient(circle at 15% 15%, #e7eee8 0, transparent 34%), radial-gradient(circle at 85% 85%, #f2e7d4 0, transparent 30%), #f4f6f2; }
+.auth-card { width: min(100%, 410px); display: grid; gap: 13px; padding: 29px; border: 1px solid #e3e9e1; border-radius: 12px; background: rgba(255, 254, 250, .96); box-shadow: 0 20px 55px rgba(27, 52, 43, .11); animation: modal-in .22s ease both; }
+.auth-card > .brand-mark { margin-bottom: 4px; }
+.auth-card h1 { margin: -5px 0 0; color: #1d352b; font: 800 24px 'Manrope', sans-serif; }
+.auth-card > p { margin: -4px 0 4px; color: #7e8b82; font-size: 11px; line-height: 1.6; }
+.auth-card .form-stack { gap: 12px; }
+.auth-card .form-stack label { font-size: 9px; }
+.auth-message { padding: 9px 10px; border: 1px solid #e7d8b8; border-radius: 6px; background: #faf5e8; color: #765d31; font-size: 9px; line-height: 1.5; }
+.auth-mode-button { justify-self: center; padding: 4px; border: 0; background: transparent; color: #397455; font-size: 9px; font-weight: 700; cursor: pointer; }
+.auth-mode-button:hover { text-decoration: underline; }
+.auth-status-icon { display: grid; place-items: center; width: 43px; height: 43px; border-radius: 11px; }
+.auth-status-icon.pending { color: #a87334; background: #faf0dc; }
+.auth-status-icon.disabled { color: #b35343; background: #f8e9e5; }
+.access-demo-notice.cloud-connected { border-color: #cfe4d2; background: #edf6ee; color: #476b4e; }
+html[data-theme="dark"] .auth-page { background: radial-gradient(circle at 15% 15%, #293832 0, transparent 34%), radial-gradient(circle at 85% 85%, #353126 0, transparent 30%), #181e23; }
+html[data-theme="dark"] .auth-card { background: #232a30; border-color: #3c454b; }
+html[data-theme="dark"] .auth-card h1 { color: #e7ece9; }
+html[data-theme="dark"] .auth-card > p { color: #a4afb0; }
+html[data-theme="dark"] .auth-message { background: #332e21; border-color: #615437; color: #e0d1a9; }
+html[data-theme="dark"] .access-demo-notice.cloud-connected { background: #25342a; border-color: #3a5a42; color: #c4dfc8; }
+@media (max-width: 480px) {
+  .auth-page { padding: 14px; }
+  .auth-card { padding: 22px; }
+}

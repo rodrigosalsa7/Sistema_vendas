@@ -39,6 +39,8 @@ import {
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import { db, seedDatabase, type AccountRole, type AccountStatus, type Budget, type Client, type Company, type CompanyMembership, type Product, type Receivable, type Sale, type StockMovement, type UserAccount } from './db';
+import { fetchCompanySnapshot, fetchRemoteVersion, isSupabaseConfigured, saveCompanySnapshot, SnapshotConflictError, supabase, type CompanySnapshotPayload } from './supabase';
+import type { Session } from '@supabase/supabase-js';
 
 type View = 'home' | 'sales' | 'clients' | 'inventory' | 'catalog' | 'finance' | 'reports' | 'settings';
 type Modal = 'product' | 'client' | 'stock' | 'history' | null;
@@ -63,7 +65,39 @@ const money = (cents: number) => new Intl.NumberFormat('pt-BR', { style: 'curren
 const dateShort = (value: string) => new Intl.DateTimeFormat('pt-BR', { day: '2-digit', month: 'short' }).format(new Date(value));
 const dateLong = (value: string) => new Intl.DateTimeFormat('pt-BR', { day: '2-digit', month: 'long', year: 'numeric' }).format(new Date(value));
 const todayLabel = new Intl.DateTimeFormat('pt-BR', { weekday: 'long', day: 'numeric', month: 'long' }).format(new Date());
-const companyInfo = { name: 'Ateliê Terra', phone: '(11) 99999-0000', email: 'contato@atelieterra.com', address: 'São Paulo, SP' };
+const emptySnapshot: CompanySnapshotPayload = { products: [], clients: [], sales: [], movements: [], receivables: [], budgets: [] };
+const fileSlug = (value: string) => value.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'loja';
+
+/** Resizes a photo to at most 900px and JPEG-compresses it, so each product image stays small to sync. */
+function compressImage(file: File, maxSide = 900, quality = 0.8): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const image = new Image();
+    image.onload = () => {
+      const scale = Math.min(1, maxSide / Math.max(image.width, image.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(image.width * scale);
+      canvas.height = Math.round(image.height * scale);
+      const context = canvas.getContext('2d');
+      if (!context) { URL.revokeObjectURL(url); reject(new Error('Canvas indisponível')); return; }
+      context.fillStyle = '#ffffff';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
+      resolve(canvas.toDataURL('image/jpeg', quality));
+    };
+    image.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Imagem inválida')); };
+    image.src = url;
+  });
+}
+const roleLabels: Record<AccountRole, string> = {
+  'general-admin': 'Administrador geral',
+  'company-admin': 'Administrador da empresa',
+  manager: 'Gerente',
+  seller: 'Vendedor',
+  stock: 'Estoquista',
+  finance: 'Financeiro',
+};
 
 function App() {
   const [view, setView] = useState<View>('home');
@@ -79,6 +113,17 @@ function App() {
   const [activeCompanyId, setActiveCompanyId] = useState<number | null>(null);
   const [demoAdminId, setDemoAdminId] = useState<number | null>(null);
   const [companyMenuOpen, setCompanyMenuOpen] = useState(false);
+  const [authSession, setAuthSession] = useState<Session | null>(null);
+  const [authLoading, setAuthLoading] = useState(isSupabaseConfigured);
+  const [cloudProfileStatus, setCloudProfileStatus] = useState<AccountStatus | null>(null);
+  const [cloudRole, setCloudRole] = useState<AccountRole | null>(null);
+  const [cloudLoading, setCloudLoading] = useState(isSupabaseConfigured);
+  const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
+  const [authName, setAuthName] = useState('');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [canResendConfirmation, setCanResendConfirmation] = useState(false);
   const [loading, setLoading] = useState(true);
   const [modal, setModal] = useState<Modal>(null);
   const [editProduct, setEditProduct] = useState<Product | null>(null);
@@ -135,7 +180,208 @@ function App() {
     setLoading(false);
   };
 
+  const syncCompanySnapshot = async (companyId = activeCompanyId) => {
+    if (!supabase || !companyId) return;
+    const company = await db.companies.get(companyId);
+    if (!company?.remoteId) return;
+    const [companyProducts, companyClients, companySales, companyMovements, companyReceivables, companyBudgets] = await Promise.all([
+      db.products.where('companyId').equals(companyId).toArray(),
+      db.clients.where('companyId').equals(companyId).toArray(),
+      db.sales.where('companyId').equals(companyId).toArray(),
+      db.movements.where('companyId').equals(companyId).toArray(),
+      db.receivables.where('companyId').equals(companyId).toArray(),
+      db.budgets.where('companyId').equals(companyId).toArray(),
+    ]);
+    const withoutLocalCompanyId = <T extends { companyId: number }>(items: T[]) => items.map(({ companyId: _localCompanyId, ...item }) => item);
+    try {
+      await saveCompanySnapshot(company.remoteId, {
+        products: withoutLocalCompanyId(companyProducts),
+        clients: withoutLocalCompanyId(companyClients),
+        sales: withoutLocalCompanyId(companySales),
+        movements: withoutLocalCompanyId(companyMovements),
+        receivables: withoutLocalCompanyId(companyReceivables),
+        budgets: withoutLocalCompanyId(companyBudgets),
+      });
+      return true;
+    } catch (error) {
+      if (error instanceof SnapshotConflictError) {
+        // Someone else saved first: discard this device's unsaved change and load the latest data.
+        const latest = await fetchCompanySnapshot(company.remoteId);
+        await hydrateCompanySnapshot(companyId, latest ?? emptySnapshot);
+        await refresh(companyId);
+        notify('Outro usuário alterou os dados ao mesmo tempo. Os dados foram atualizados; refaça a última operação.');
+      } else {
+        notify(`Não foi possível salvar na nuvem: ${error instanceof Error ? error.message : 'erro desconhecido'}. Verifique a internet e tente novamente.`);
+      }
+      return false;
+    }
+  };
+
+  /** Downloads the company's data from the cloud if another device changed it since the last load. */
+  const pullLatestSnapshot = async (companyId = activeCompanyId) => {
+    if (!supabase || !companyId) return;
+    const company = await db.companies.get(companyId);
+    if (!company?.remoteId) return;
+    try {
+      if ((await fetchRemoteVersion(company.remoteId)) === null) return;
+      const latest = await fetchCompanySnapshot(company.remoteId);
+      await hydrateCompanySnapshot(companyId, latest ?? emptySnapshot);
+      await refresh(companyId);
+    } catch {
+      // Offline or temporary failure: keep working with the local copy; the save step reports errors.
+    }
+  };
+
+  const hydrateCompanySnapshot = async (companyId: number, snapshot: CompanySnapshotPayload) => {
+    const rowsForCompany = <T extends object>(items: unknown[] | undefined) => (items ?? []).map((item) => ({ ...(item as T), companyId }));
+    await db.transaction('rw', [db.products, db.clients, db.sales, db.movements, db.receivables, db.budgets], async () => {
+      await Promise.all([
+        db.products.where('companyId').equals(companyId).delete(),
+        db.clients.where('companyId').equals(companyId).delete(),
+        db.sales.where('companyId').equals(companyId).delete(),
+        db.movements.where('companyId').equals(companyId).delete(),
+        db.receivables.where('companyId').equals(companyId).delete(),
+        db.budgets.where('companyId').equals(companyId).delete(),
+      ]);
+      if (snapshot.products?.length) await db.products.bulkPut(rowsForCompany<Product>(snapshot.products));
+      if (snapshot.clients?.length) await db.clients.bulkPut(rowsForCompany<Client>(snapshot.clients));
+      if (snapshot.sales?.length) await db.sales.bulkPut(rowsForCompany<Sale>(snapshot.sales));
+      if (snapshot.movements?.length) await db.movements.bulkPut(rowsForCompany<StockMovement>(snapshot.movements));
+      if (snapshot.receivables?.length) await db.receivables.bulkPut(rowsForCompany<Receivable>(snapshot.receivables));
+      if (snapshot.budgets?.length) await db.budgets.bulkPut(rowsForCompany<Budget>(snapshot.budgets));
+    });
+  };
+
+  const loadCloudContext = async (session: Session) => {
+    if (!supabase) return;
+    const { data: profile, error: profileError } = await supabase.from('profiles')
+      .select('id,email,full_name,role,access_status,created_at')
+      .eq('id', session.user.id)
+      .maybeSingle();
+    if (profileError) throw profileError;
+    if (!profile) throw new Error('Perfil não encontrado. Verifique a migração do banco.');
+    setCloudProfileStatus(profile.access_status as AccountStatus);
+    setCloudRole(profile.role as AccountRole);
+    if (profile.access_status !== 'active') {
+      setLoading(false);
+      setCloudLoading(false);
+      return;
+    }
+
+    const [companyResult, membershipResult, profileResult] = await Promise.all([
+      supabase.from('companies').select('id,name,city,created_at').order('name'),
+      supabase.from('company_memberships').select('user_id,company_id,role,status'),
+      supabase.from('profiles').select('id,email,full_name,role,access_status,created_at'),
+    ]);
+    if (companyResult.error) throw companyResult.error;
+    if (membershipResult.error) throw membershipResult.error;
+    if (profileResult.error && profile.role === 'general-admin') throw profileResult.error;
+    const cloudCompanies = companyResult.data ?? [];
+    const visibleProfiles = profile.role === 'general-admin' ? profileResult.data ?? [] : [profile];
+    const localCompanyIds = new Map<string, number>();
+
+    for (const remoteCompany of cloudCompanies) {
+      const localCompanies = await db.companies.toArray();
+      // Match only by remote id, so demo/local data in this browser is never uploaded to the cloud.
+      let localCompany = localCompanies.find((item) => item.remoteId === remoteCompany.id);
+      if (localCompany?.id && (localCompany.name !== remoteCompany.name || localCompany.city !== (remoteCompany.city ?? undefined))) {
+        await db.companies.update(localCompany.id, { name: remoteCompany.name, city: remoteCompany.city ?? undefined });
+        localCompany = await db.companies.get(localCompany.id);
+      }
+      if (!localCompany?.id) {
+        const id = await db.companies.add({ remoteId: remoteCompany.id, name: remoteCompany.name, city: remoteCompany.city ?? undefined, createdAt: remoteCompany.created_at });
+        localCompany = await db.companies.get(id);
+      }
+      if (localCompany?.id) localCompanyIds.set(remoteCompany.id, localCompany.id);
+    }
+
+    const localUserIds = new Map<string, number>();
+    for (const remoteUser of visibleProfiles) {
+      let localUser = (await db.userAccounts.toArray()).find((user) => user.remoteId === remoteUser.id || user.email === remoteUser.email);
+      const userData = {
+        remoteId: remoteUser.id,
+        name: remoteUser.full_name || remoteUser.email,
+        email: remoteUser.email,
+        role: remoteUser.role as AccountRole,
+        status: remoteUser.access_status as AccountStatus,
+        createdAt: remoteUser.created_at,
+      };
+      if (localUser?.id) await db.userAccounts.update(localUser.id, userData);
+      else {
+        const id = await db.userAccounts.add(userData);
+        localUser = await db.userAccounts.get(id);
+      }
+      if (localUser?.id) localUserIds.set(remoteUser.id, localUser.id);
+    }
+
+    const remoteMemberships = membershipResult.data ?? [];
+    if (profile.role === 'general-admin') {
+      for (const company of cloudCompanies) {
+        const localCompanyId = localCompanyIds.get(company.id);
+        const localUserId = localUserIds.get(profile.id);
+        if (localCompanyId && localUserId) await db.memberships.put({ userId: localUserId, remoteUserId: profile.id, companyId: localCompanyId });
+      }
+    }
+    for (const membership of remoteMemberships) {
+      const localCompanyId = localCompanyIds.get(membership.company_id);
+      const localUserId = localUserIds.get(membership.user_id);
+      if (localCompanyId && localUserId && membership.status === 'active') {
+        await db.memberships.put({ userId: localUserId, remoteUserId: membership.user_id, companyId: localCompanyId });
+      }
+    }
+
+    const localUserId = localUserIds.get(profile.id);
+    if (!localUserId) throw new Error('Não foi possível vincular o perfil autenticado.');
+    setDemoAdminId(localUserId);
+    const savedRemoteCompanyId = localStorage.getItem('vf-active-company-remote');
+    const allowedRemoteCompanyIds = profile.role === 'general-admin'
+      ? cloudCompanies.map((company) => company.id)
+      : remoteMemberships.filter((membership) => membership.status === 'active').map((membership) => membership.company_id);
+    const chosenRemoteCompanyId = allowedRemoteCompanyIds.includes(savedRemoteCompanyId ?? '') ? savedRemoteCompanyId! : allowedRemoteCompanyIds[0];
+    const chosenLocalCompanyId = localCompanyIds.get(chosenRemoteCompanyId);
+    if (!chosenLocalCompanyId) {
+      setLoading(false);
+      setCloudLoading(false);
+      return;
+    }
+    localStorage.setItem('vf-active-company-remote', chosenRemoteCompanyId);
+    setActiveCompanyId(chosenLocalCompanyId);
+    const snapshot = await fetchCompanySnapshot(chosenRemoteCompanyId);
+    await hydrateCompanySnapshot(chosenLocalCompanyId, snapshot ?? emptySnapshot);
+    await refresh(chosenLocalCompanyId);
+    setCloudLoading(false);
+  };
+
   useEffect(() => {
+    if (supabase) {
+      const callbackParams = new URLSearchParams(window.location.hash.slice(1));
+      const callbackErrorCode = callbackParams.get('error_code');
+      if (callbackErrorCode === 'otp_expired') {
+        setCanResendConfirmation(true);
+        setAuthError('O link de confirmação expirou. Informe seu e-mail e solicite um novo link.');
+        window.history.replaceState({}, document.title, `${window.location.pathname}${window.location.search}`);
+      }
+      const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+        setAuthSession(session);
+        setAuthLoading(false);
+      });
+      void supabase.auth.getSession().then(({ data, error }) => {
+        if (error && callbackErrorCode !== 'otp_expired') {
+          setAuthError('Não foi possível verificar sua sessão. Tente entrar novamente.');
+        }
+        setAuthSession(data.session);
+        setAuthLoading(false);
+      });
+      const captureInstall = (event: Event) => {
+        event.preventDefault();
+        setInstallEvent(event as InstallPromptEvent);
+      };
+      window.addEventListener('beforeinstallprompt', captureInstall);
+      return () => {
+        subscription.unsubscribe();
+        window.removeEventListener('beforeinstallprompt', captureInstall);
+      };
+    }
     void seedDatabase().then(async ({ companyId, adminId }) => {
       const allMemberships = await db.memberships.toArray();
       const savedCompanyId = Number(localStorage.getItem('vf-active-company'));
@@ -155,6 +401,40 @@ function App() {
   }, []);
 
   useEffect(() => {
+    if (!supabase || !authSession) {
+      if (supabase) {
+        setCloudProfileStatus(null);
+        setCloudLoading(false);
+      }
+      return;
+    }
+    let cancelled = false;
+    setCloudLoading(true);
+    void loadCloudContext(authSession).catch((error: unknown) => {
+      if (!cancelled) {
+        setAuthError(error instanceof Error ? error.message : 'Não foi possível carregar os dados da conta.');
+        setCloudLoading(false);
+      }
+    });
+    return () => { cancelled = true; };
+    // Reload only when the signed-in user changes, not on every hourly token refresh.
+  }, [authSession?.user.id]);
+
+  // Keep this device up to date with changes made on other devices.
+  useEffect(() => {
+    if (!supabase || !authSession || !activeCompanyId) return;
+    const pull = () => { if (document.visibilityState === 'visible') void pullLatestSnapshot(activeCompanyId); };
+    const timer = window.setInterval(pull, 60_000);
+    window.addEventListener('focus', pull);
+    document.addEventListener('visibilitychange', pull);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', pull);
+      document.removeEventListener('visibilitychange', pull);
+    };
+  }, [authSession?.user.id, activeCompanyId]);
+
+  useEffect(() => {
     document.documentElement.dataset.theme = theme;
     document.documentElement.style.setProperty('--brand', companyColor);
     localStorage.setItem('vf-theme', theme);
@@ -172,6 +452,7 @@ function App() {
 
   const pageTitle = navigation.find((item) => item.id === view)?.label ?? 'Início';
   const activeCompany = companies.find((company) => company.id === activeCompanyId);
+  const storeName = activeCompany?.name ?? "Barcelo's Jóias";
   const accessibleCompanies = companies.filter((company) => memberships.some((membership) => membership.userId === demoAdminId && membership.companyId === company.id));
   const activeProducts = products.filter((product) => product.active);
   const lowStock = activeProducts.filter((product) => product.stock <= product.minimumStock);
@@ -190,31 +471,106 @@ function App() {
   const todayTotal = todaySales.reduce((total, sale) => total + sale.totalCents, 0);
   const notify = (message: string) => setToast(message);
 
+  const submitAuthentication = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!supabase) return;
+    setAuthError('');
+    setCanResendConfirmation(false);
+    setAuthLoading(true);
+    const result = authMode === 'signin'
+      ? await supabase.auth.signInWithPassword({ email: authEmail.trim(), password: authPassword })
+      : await supabase.auth.signUp({ email: authEmail.trim(), password: authPassword, options: { data: { full_name: authName.trim() } } });
+    setAuthLoading(false);
+    if (result.error) {
+      setAuthError(result.error.message.includes('Invalid login credentials') ? 'E-mail ou senha incorretos.' : result.error.message);
+      return;
+    }
+    if (authMode === 'signup' && !result.data.session) {
+      setAuthError('Conta criada. Confirme o e-mail enviado para continuar; o administrador precisará aprovar o acesso.');
+    }
+  };
+
+  const resendConfirmation = async () => {
+    if (!supabase) return;
+    if (!authEmail.trim()) {
+      setAuthError('Informe seu e-mail para enviarmos outro link.');
+      return;
+    }
+    setAuthLoading(true);
+    const { error } = await supabase.auth.resend({ type: 'signup', email: authEmail.trim() });
+    setAuthLoading(false);
+    if (error) {
+      setAuthError('Não foi possível reenviar o link. Verifique o e-mail e tente novamente.');
+      return;
+    }
+    setCanResendConfirmation(false);
+    setAuthError('Solicitação enviada. Verifique sua caixa de entrada e a pasta de spam.');
+  };
+
+  const signOut = async () => {
+    if (!supabase) return;
+    await supabase.auth.signOut();
+    setCloudProfileStatus(null);
+    setActiveCompanyId(null);
+    setLoading(true);
+  };
+
+  if (supabase && authLoading) return <FullScreenMessage title="Conectando sua conta" text="Verificando a sessão com segurança..." />;
+  if (supabase && !authSession) return <AuthScreen mode={authMode} name={authName} email={authEmail} password={authPassword} error={authError} busy={authLoading} canResend={canResendConfirmation} setMode={setAuthMode} setName={setAuthName} setEmail={setAuthEmail} setPassword={setAuthPassword} onSubmit={submitAuthentication} onResend={() => void resendConfirmation()} />;
+  if (supabase && authSession && cloudLoading) return <FullScreenMessage title="Carregando sua empresa" text="Verificando permissões e sincronizando dados..." />;
+  if (supabase && authSession && cloudProfileStatus !== 'active') return <AccessGate status={cloudProfileStatus} error={authError} onSignOut={() => void signOut()} />;
+
   const changeCompany = async (companyId: number) => {
     if (!accessibleCompanies.some((company) => company.id === companyId)) return notify('Este usuário não tem acesso à empresa selecionada.');
+    const company = companies.find((entry) => entry.id === companyId);
     setActiveCompanyId(companyId);
     setCompanyMenuOpen(false);
     setCart([]);
     localStorage.setItem('vf-active-company', String(companyId));
+    if (supabase && company?.remoteId) {
+      localStorage.setItem('vf-active-company-remote', company.remoteId);
+      const snapshot = await fetchCompanySnapshot(company.remoteId);
+      if (snapshot) await hydrateCompanySnapshot(companyId, snapshot);
+    }
     await refresh(companyId);
-    notify(`Empresa alterada para ${companies.find((company) => company.id === companyId)?.name ?? 'empresa'}.`);
+    notify(`Empresa alterada para ${company?.name ?? 'empresa'}.`);
   };
 
   const createCompany = async (name: string, city: string) => {
     const companyName = name.trim();
     if (!companyName) return notify('Informe o nome da empresa.');
-    const companyId = await db.companies.add({ name: companyName, city: city.trim() || undefined, createdAt: new Date().toISOString() });
+    let remoteId: string | undefined;
+    if (supabase) {
+      const { data, error } = await supabase.from('companies').insert({ name: companyName, city: city.trim() || null }).select('id').single();
+      if (error) return notify(error.message);
+      remoteId = data.id;
+    }
+    const companyId = await db.companies.add({ remoteId, name: companyName, city: city.trim() || undefined, createdAt: new Date().toISOString() });
     if (demoAdminId) await db.memberships.put({ userId: demoAdminId, companyId });
     setActiveCompanyId(companyId);
     setCompanyMenuOpen(false);
     localStorage.setItem('vf-active-company', String(companyId));
+    if (remoteId) localStorage.setItem('vf-active-company-remote', remoteId);
     await refresh(companyId);
+    if (remoteId) await syncCompanySnapshot(companyId);
     notify(`Empresa ${companyName} criada e vinculada ao administrador geral.`);
   };
 
   const createUserAccount = async (name: string, email: string, role: AccountRole, companyIds: number[]) => {
     const normalizedEmail = email.trim().toLocaleLowerCase('pt-BR');
     if (!name.trim() || !normalizedEmail || !companyIds.length) return notify('Informe nome, e-mail e ao menos uma empresa.');
+    if (supabase) {
+      if (cloudRole !== 'general-admin') return notify('A aprovação de contas está disponível para o administrador geral.');
+      const { data: target, error: profileError } = await supabase.from('profiles').select('id').eq('email', normalizedEmail).maybeSingle();
+      if (profileError) return notify(profileError.message);
+      if (!target) return notify('Peça à pessoa para criar uma conta pelo botão “Solicitar acesso” antes de aprová-la.');
+      const remoteCompanyIds = await Promise.all(companyIds.map(async (id) => (await db.companies.get(id))?.remoteId));
+      if (remoteCompanyIds.some((id) => !id)) return notify('Uma empresa selecionada ainda não está no banco remoto.');
+      const { error } = await supabase.rpc('approve_user', { target_user_id: target.id, new_role: role, company_ids: remoteCompanyIds });
+      if (error) return notify(error.message);
+      if (authSession) await loadCloudContext(authSession);
+      return notify('Usuário aprovado e vinculado às empresas selecionadas.');
+    }
     if (await db.userAccounts.where('email').equals(normalizedEmail).first()) return notify('Já existe um usuário com esse e-mail.');
     await db.transaction('rw', db.userAccounts, db.memberships, async () => {
       const userId = await db.userAccounts.add({ name: name.trim(), email: normalizedEmail, role, status: 'pending', createdAt: new Date().toISOString() });
@@ -225,6 +581,20 @@ function App() {
   };
 
   const updateUserStatus = async (userId: number, status: AccountStatus) => {
+    const account = userAccounts.find((user) => user.id === userId);
+    if (supabase && account?.remoteId) {
+      if (status === 'active') {
+        const remoteCompanyIds = await Promise.all(memberships.filter((membership) => membership.userId === userId).map(async (membership) => (await db.companies.get(membership.companyId))?.remoteId));
+        if (!remoteCompanyIds.length || remoteCompanyIds.some((id) => !id)) return notify('Selecione as empresas ao aprovar este usuário.');
+        const { error } = await supabase.rpc('approve_user', { target_user_id: account.remoteId, new_role: account.role, company_ids: remoteCompanyIds });
+        if (error) return notify(error.message);
+      } else {
+        const { error } = await supabase.rpc('set_user_access', { target_user_id: account.remoteId, new_status: status });
+        if (error) return notify(error.message);
+      }
+      if (authSession) await loadCloudContext(authSession);
+      return notify(status === 'active' ? 'Acesso permitido.' : 'Acesso desabilitado.');
+    }
     await db.userAccounts.update(userId, { status });
     await refresh();
     notify(status === 'active' ? 'Acesso permitido.' : 'Acesso desabilitado.');
@@ -234,6 +604,14 @@ function App() {
     if (userId === demoAdminId) return notify('Não é possível excluir o usuário da sessão atual.');
     const account = userAccounts.find((user) => user.id === userId);
     if (!account || !window.confirm(`Excluir o acesso de ${account.name}?`)) return;
+    if (supabase && account.remoteId) {
+      const { error } = await supabase.rpc('remove_user_access', { target_user_id: account.remoteId });
+      if (error) return notify(error.message);
+      await db.memberships.where('userId').equals(userId).delete();
+      await db.userAccounts.update(userId, { status: 'disabled' });
+      await refresh();
+      return notify('Acesso removido. A conta de autenticação foi mantida desabilitada para preservar o histórico.');
+    }
     await db.transaction('rw', db.userAccounts, db.memberships, async () => {
       await db.memberships.where('userId').equals(userId).delete();
       await db.userAccounts.delete(userId);
@@ -282,10 +660,10 @@ function App() {
     const doc = new jsPDF();
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(20);
-    doc.text(companyInfo.name, 18, 22);
+    doc.text(storeName, 18, 22);
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(10);
-    doc.text(`${companyInfo.phone} · ${companyInfo.email} · ${companyInfo.address}`, 18, 30);
+    if (activeCompany?.city) doc.text(activeCompany.city, 18, 30);
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(15);
     doc.text('Catálogo de produtos', 18, 46);
@@ -301,7 +679,7 @@ function App() {
       doc.text(money(product.priceCents), 190, y, { align: 'right' });
       y += 8;
     }
-    doc.save('catalogo-atelie-terra.pdf');
+    doc.save(`catalogo-${fileSlug(storeName)}.pdf`);
     notify('Catálogo baixado em PDF. Você já pode compartilhar o arquivo com seus clientes.');
   };
 
@@ -311,6 +689,7 @@ function App() {
       const product = products.find((entry) => entry.id === item.productId);
       return product ? [{ productId: item.productId, name: product.name, quantity: item.quantity, unitPriceCents: item.isGift ? 0 : product.priceCents, isGift: item.isGift }] : [];
     });
+    await pullLatestSnapshot();
     const number = `VD-${String(Date.now()).slice(-6)}`;
     try {
       await db.transaction('rw', db.products, db.movements, db.sales, db.receivables, async () => {
@@ -380,6 +759,7 @@ function App() {
       setFreightCents(0);
       setFreightCourtesy(false);
       setDiscountValue('');
+      if (supabase && !(await syncCompanySnapshot())) return;
       await refresh();
       notify(`Venda ${number} finalizada com sucesso.`);
     } catch (error) {
@@ -397,7 +777,9 @@ function App() {
     const name = String(form.get('name') ?? '').trim();
     const category = String(form.get('category') ?? '').trim();
     if (!name || !category || !Number.isFinite(price) || price <= 0 || !Number.isFinite(cost) || cost < 0) return notify('Informe nome, categoria e valores válidos.');
-    const nextCode = String(Math.max(0, ...products.map((product) => Number(product.code) || 0)) + 1).padStart(4, '0');
+    await pullLatestSnapshot();
+    const currentProducts = activeCompanyId ? await db.products.where('companyId').equals(activeCompanyId).toArray() : products;
+    const nextCode = String(Math.max(0, ...currentProducts.map((product) => Number(product.code) || 0)) + 1).padStart(4, '0');
     const productData = {
         name,
         category,
@@ -419,6 +801,7 @@ function App() {
     setModal(null);
     setEditProduct(null);
     setProductPhoto('');
+    if (supabase && !(await syncCompanySnapshot())) return;
     await refresh();
     notify('Produto cadastrado.');
   };
@@ -429,8 +812,10 @@ function App() {
     const name = String(form.get('name') ?? '').trim();
     const phone = String(form.get('phone') ?? '').trim();
     if (!name || !phone) return notify('Informe nome e WhatsApp do cliente.');
+    await pullLatestSnapshot();
     await db.clients.add({ companyId: activeCompanyId!, name, phone, email: String(form.get('email') ?? '').trim() || undefined, cpf: String(form.get('cpf') ?? '').trim() || undefined, address: String(form.get('address') ?? '').trim() || undefined, active: true });
     setModal(null);
+    if (supabase && !(await syncCompanySnapshot())) return;
     await refresh();
     notify('Cliente cadastrado.');
   };
@@ -445,11 +830,10 @@ function App() {
     const doc = new jsPDF();
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(19);
-    doc.text(companyInfo.name, 18, 22);
+    doc.text(storeName, 18, 22);
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(10);
-    doc.text(companyInfo.address, 18, 29);
-    doc.text(`${companyInfo.phone} · ${companyInfo.email}`, 18, 35);
+    if (activeCompany?.city) doc.text(activeCompany.city, 18, 29);
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(15);
     doc.text(`Orçamento ${number}`, 18, 50);
@@ -497,6 +881,7 @@ function App() {
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(9);
     doc.text('Validade: 7 dias. Orçamento não reserva estoque.', 18, y + 14);
+    await pullLatestSnapshot();
     await db.budgets.add({
       companyId: activeCompanyId!,
       number,
@@ -510,6 +895,7 @@ function App() {
       discountCents,
     });
     doc.save(`orcamento-${number.toLowerCase()}.pdf`);
+    if (supabase && !(await syncCompanySnapshot())) return;
     await refresh();
     notify(`Orçamento ${number} salvo e baixado em PDF.`);
   };
@@ -521,6 +907,7 @@ function App() {
     const quantity = Math.floor(Number(form.get('quantity')));
     const reason = String(form.get('reason') ?? '').trim();
     if (!quantity || quantity < 1 || !reason) return notify('Informe uma quantidade e o motivo da movimentação.');
+    await pullLatestSnapshot();
     try {
       await db.transaction('rw', db.products, db.movements, async () => {
       const current = await db.products.get(stockProduct.id!);
@@ -536,6 +923,7 @@ function App() {
     }
     setModal(null);
     setStockProduct(null);
+    if (supabase && !(await syncCompanySnapshot())) return;
     await refresh();
     notify(stockMode === 'entry' ? 'Entrada de estoque registrada.' : 'Saída de estoque registrada.');
   };
@@ -591,9 +979,9 @@ function App() {
             <span>{money(todayTotal)}</span>
             <small>{todaySales.length} {todaySales.length === 1 ? 'pedido' : 'pedidos'} registrados</small>
           </div>
-          <button className="profile-row" type="button">
+          <button className="profile-row" type="button" onClick={() => { if (supabase) void signOut(); }} aria-label={supabase ? 'Sair da conta' : 'Perfil do usuário'}>
             <span className="profile-avatar">RS</span>
-            <span className="profile-copy"><strong>{userAccounts.find((user) => user.id === demoAdminId)?.name ?? 'Rodrigo Salsa'}</strong><small>Administrador geral</small></span>
+            <span className="profile-copy"><strong>{userAccounts.find((user) => user.id === demoAdminId)?.name ?? authSession?.user.user_metadata.full_name ?? 'Rodrigo Salsa'}</strong><small>{cloudRole ? roleLabels[cloudRole] : 'Administrador geral'}</small></span>
             <ChevronDown size={15} />
           </button>
           <div className="version-label">VendaFácil · versão 0.1.0</div>
@@ -628,7 +1016,7 @@ function App() {
             {view === 'catalog' && <><CatalogPage products={activeProducts} /><CatalogExportPanel products={activeProducts} onExport={downloadCatalog} /></>}
             {view === 'finance' && <><FinancePage sales={sales} /><ReceivablesPanel receivables={receivables} /></>}
             {view === 'reports' && <ReportsPage sales={sales} products={activeProducts} clientsCount={clients.length} />}
-            {view === 'settings' && <><SettingsPage onInstall={() => void installApp()} companyName={activeCompany?.name ?? 'Ateliê Terra'} /><ThemePromotionSettings theme={theme} setTheme={setTheme} companyColor={companyColor} setCompanyColor={setCompanyColor} promotionDays={promotionDays} setPromotionDays={setPromotionDays} promotionStart={promotionStart} setPromotionStart={setPromotionStart} promotionEnd={promotionEnd} setPromotionEnd={setPromotionEnd} /><UserAccessSettings companies={companies} users={userAccounts} memberships={memberships} currentUserId={demoAdminId} onCreateCompany={createCompany} onCreateUser={createUserAccount} onUpdateStatus={updateUserStatus} onDeleteUser={deleteUserAccount} /></>}
+            {view === 'settings' && <><SettingsPage onInstall={() => void installApp()} companyName={storeName} cloudMode={Boolean(supabase)} /><ThemePromotionSettings theme={theme} setTheme={setTheme} companyColor={companyColor} setCompanyColor={setCompanyColor} promotionDays={promotionDays} setPromotionDays={setPromotionDays} promotionStart={promotionStart} setPromotionStart={setPromotionStart} promotionEnd={promotionEnd} setPromotionEnd={setPromotionEnd} />{(!supabase || cloudRole === 'general-admin') ? <UserAccessSettings cloudMode={Boolean(supabase)} companies={companies} users={userAccounts} memberships={memberships} currentUserId={demoAdminId} onCreateCompany={createCompany} onCreateUser={createUserAccount} onUpdateStatus={updateUserStatus} onDeleteUser={deleteUserAccount} /> : <div className="access-demo-notice"><UsersRound size={16} /><span>O gerenciamento global de usuários e empresas é exclusivo do administrador geral. Solicite a ele qualquer alteração de acesso.</span></div>}</>}
           </div>
         )}
       </main>
@@ -653,7 +1041,7 @@ function App() {
           <div className="form-row"><label>Preço de venda<input name="price" type="number" min="0.01" step="0.01" defaultValue={editProduct ? (editProduct.priceCents / 100).toFixed(2) : ''} placeholder="0,00" required /></label><label>Estoque mínimo<input name="minimumStock" type="number" min="0" step="1" defaultValue={editProduct?.minimumStock ?? 0} /></label></div>
           {!editProduct && <label>Estoque inicial<input name="stock" type="number" min="0" step="1" defaultValue="0" /></label>}
           {editProduct && <label>Estoque atual<input value={`${editProduct.stock} unidades`} readOnly /></label>}
-          <label className="photo-upload-label">Foto do produto<input type="file" accept="image/*" capture="environment" onChange={(event) => { const file = event.target.files?.[0]; if (!file) return; const reader = new FileReader(); reader.onload = () => setProductPhoto(String(reader.result ?? '')); reader.readAsDataURL(file); }} /><span className="photo-upload-control"><ImagePlus size={18} /> Escolher foto ou abrir câmera <small>JPG, PNG ou imagem do aparelho</small></span></label>
+          <label className="photo-upload-label">Foto do produto<input type="file" accept="image/*" capture="environment" onChange={(event) => { const file = event.target.files?.[0]; if (!file) return; void compressImage(file).then(setProductPhoto).catch(() => notify('Não foi possível ler esta imagem.')); }} /><span className="photo-upload-control"><ImagePlus size={18} /> Escolher foto ou abrir câmera <small>JPG, PNG ou imagem do aparelho</small></span></label>
           {productPhoto && <div className="photo-preview"><img src={productPhoto} alt="Prévia do produto" /><button className="icon-button small" type="button" aria-label="Remover foto" onClick={() => setProductPhoto('')}><X size={15} /></button></div>}
           <input type="hidden" name="imageDataUrl" value={productPhoto} />
           <div className="form-actions"><button className="button-secondary" type="button" onClick={() => { setModal(null); setEditProduct(null); setProductPhoto(''); }}>Cancelar</button><button className="button-primary" type="submit"><Check size={16} /> Salvar produto</button></div>
@@ -773,11 +1161,12 @@ function ReportsPage({ sales, products, clientsCount }: { sales: Sale[]; product
   return <><PageIntro eyebrow="ANÁLISE DA LOJA" title="Os números que ajudam a decidir." description="Indicadores do histórico registrado neste dispositivo." action={<button className="button-secondary" type="button" onClick={() => window.print()}><Download size={16} /> Imprimir resumo</button>} /><section className="report-highlights"><div className="report-highlight"><span className="report-icon teal"><CircleDollarSign size={18} /></span><small>Faturamento registrado</small><strong>{money(gross)}</strong><span>{sales.length} vendas</span></div><div className="report-highlight"><span className="report-icon orange"><ShoppingBag size={18} /></span><small>Itens vendidos</small><strong>{sold}</strong><span>Unidades totais</span></div><div className="report-highlight"><span className="report-icon blue"><UsersRound size={18} /></span><small>Clientes cadastrados</small><strong>{clientsCount}</strong><span>Veja a lista de clientes</span></div></section><div className="report-grid"><div className="panel report-panel"><span className="section-kicker">DESTAQUE DO ESTOQUE</span><h3>Produto com maior saldo</h3>{best ? <div className="report-best"><span className="product-glyph"><Package size={19} /></span><strong>{best.name}</strong><span>{best.stock} unidades</span></div> : <p>Nenhum produto cadastrado.</p>}</div><div className="panel report-panel"><span className="section-kicker">PERÍODO ATUAL</span><h3>Visão do negócio</h3><p>Relatórios por período, lucro, curva ABC e exportação estarão disponíveis nas próximas fases.</p></div></div></>;
 }
 
-function SettingsPage({ onInstall, companyName }: { onInstall: () => void; companyName: string }) {
-  return <><PageIntro eyebrow="PREFERÊNCIAS" title="Ajuste a loja ao seu jeito." description="Informações básicas e opções deste dispositivo." /><div className="settings-layout"><div className="panel settings-panel"><div className="settings-heading"><span className="company-avatar large">{companyName.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><div><strong>{companyName}</strong><small>Empresa ativa</small></div><button className="button-secondary" type="button" onClick={() => window.alert('Edição dos dados da empresa estará disponível em uma próxima fase.')}>Editar</button></div><div className="settings-list"><div><span>Nome fantasia</span><strong>{companyName}</strong></div><div><span>Moeda</span><strong>Real brasileiro (BRL)</strong></div><div><span>Persistência dos dados</span><strong>IndexedDB neste dispositivo</strong></div></div></div><div className="panel settings-install"><span className="install-illustration"><Smartphone size={25} /></span><div><strong>Leve o VendaFácil com você</strong><p>Instale o aplicativo no celular, tablet ou computador para abrir em uma janela própria.</p></div><button className="button-primary" type="button" onClick={onInstall}><Download size={16} /> Instalar aplicativo</button></div><div className="privacy-note"><Check size={16} /><span>O banco de dados local não tem mensalidade e mantém os registros apenas neste navegador e dispositivo. Faça cópias de segurança antes de trocar de aparelho.</span></div></div></>;
+function SettingsPage({ onInstall, companyName, cloudMode }: { onInstall: () => void; companyName: string; cloudMode: boolean }) {
+  return <><PageIntro eyebrow="PREFERÊNCIAS" title="Ajuste a loja ao seu jeito." description="Informações básicas e opções deste dispositivo." /><div className="settings-layout"><div className="panel settings-panel"><div className="settings-heading"><span className="company-avatar large">{companyName.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><div><strong>{companyName}</strong><small>Empresa ativa</small></div><button className="button-secondary" type="button" onClick={() => window.alert('Edição dos dados da empresa estará disponível em uma próxima fase.')}>Editar</button></div><div className="settings-list"><div><span>Nome fantasia</span><strong>{companyName}</strong></div><div><span>Moeda</span><strong>Real brasileiro (BRL)</strong></div><div><span>Persistência dos dados</span><strong>{cloudMode ? 'Supabase PostgreSQL' : 'IndexedDB neste dispositivo'}</strong></div></div></div><div className="panel settings-install"><span className="install-illustration"><Smartphone size={25} /></span><div><strong>Leve o VendaFácil com você</strong><p>Instale o aplicativo no celular, tablet ou computador para abrir em uma janela própria.</p></div><button className="button-primary" type="button" onClick={onInstall}><Download size={16} /> Instalar aplicativo</button></div><div className="privacy-note"><Check size={16} /><span>{cloudMode ? 'Dados sincronizados com o banco da empresa. O acesso é validado no servidor por usuário e empresa.' : 'O banco de dados local não tem mensalidade e mantém os registros apenas neste navegador e dispositivo. Faça cópias de segurança antes de trocar de aparelho.'}</span></div></div></>;
 }
 
-function UserAccessSettings({ companies, users, memberships, currentUserId, onCreateCompany, onCreateUser, onUpdateStatus, onDeleteUser }: {
+function UserAccessSettings({ cloudMode, companies, users, memberships, currentUserId, onCreateCompany, onCreateUser, onUpdateStatus, onDeleteUser }: {
+  cloudMode: boolean;
   companies: Company[];
   users: UserAccount[];
   memberships: CompanyMembership[];
@@ -805,11 +1194,27 @@ function UserAccessSettings({ companies, users, memberships, currentUserId, onCr
 
   return <section className="user-access-section">
     <PageIntro eyebrow="ACESSO E EQUIPE" title="Usuários e empresas" description="Vincule cada conta às empresas que poderá acessar e gerencie a situação do acesso." />
-    <div className="access-demo-notice"><TriangleAlert size={16} /><span>Modo local de demonstração: estes vínculos não substituem autenticação. Para controlar logins reais e sincronizar acessos entre dispositivos, será necessário conectar um backend.</span></div>
+    <div className={cloudMode ? 'access-demo-notice cloud-connected' : 'access-demo-notice'}>{cloudMode ? <Check size={16} /> : <TriangleAlert size={16} />}<span>{cloudMode ? 'Conectado ao Supabase com regras de acesso no banco. Novos usuários devem solicitar uma conta e confirmar o e-mail antes da aprovação.' : 'Modo local de demonstração: estes vínculos não substituem autenticação. Para controlar logins reais e sincronizar acessos entre dispositivos, conecte um backend.'}</span></div>
     <div className="panel company-management-panel"><div className="panel-heading"><div><span className="section-kicker">EMPRESAS</span><h3>Empresas cadastradas</h3></div><span className="company-count">{companies.length}</span></div><div className="company-list">{companies.map((company) => <div className="company-list-row" key={company.id}><span className="company-menu-avatar">{company.name.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span><span><strong>{company.name}</strong><small>{company.city ?? 'Localidade não informada'}</small></span><span className="company-member-count">{memberships.filter((membership) => membership.companyId === company.id).length} acessos</span></div>)}</div><form className="company-create-form" onSubmit={(event) => { event.preventDefault(); void onCreateCompany(companyName, companyCity).then(() => { setCompanyName(''); setCompanyCity(''); }); }}><label>Nome da empresa<input value={companyName} onChange={(event) => setCompanyName(event.target.value)} placeholder="Ex.: Loja Centro" required /></label><label>Cidade / unidade<input value={companyCity} onChange={(event) => setCompanyCity(event.target.value)} placeholder="Ex.: Campinas, SP" /></label><button className="button-secondary" type="submit"><Plus size={15} /> Adicionar empresa</button></form></div>
-    <div className="panel user-management-panel"><div className="panel-heading"><div><span className="section-kicker">USUÁRIOS</span><h3>Adicionar acesso</h3></div><UsersRound size={18} /></div><form className="user-create-form" onSubmit={(event) => { event.preventDefault(); void onCreateUser(userName, userEmail, userRole, selectedCompanies).then(() => { setUserName(''); setUserEmail(''); setSelectedCompanies([]); }); }}><div className="user-create-fields"><label>Nome completo<input value={userName} onChange={(event) => setUserName(event.target.value)} placeholder="Nome da pessoa" required /></label><label>E-mail<input type="email" value={userEmail} onChange={(event) => setUserEmail(event.target.value)} placeholder="pessoa@empresa.com" required /></label><label>Perfil<select value={userRole} onChange={(event) => setUserRole(event.target.value as AccountRole)}>{Object.entries(roleLabels).map(([role, label]) => <option key={role} value={role}>{label}</option>)}</select></label></div><fieldset className="company-access-fieldset"><legend>Empresas que poderá acessar</legend>{companies.length ? companies.map((company) => <label key={company.id}><input type="checkbox" checked={selectedCompanies.includes(company.id!)} onChange={(event) => setSelectedCompanies((current) => event.target.checked ? [...current, company.id!] : current.filter((id) => id !== company.id))} /><span>{company.name}</span></label>) : <span className="form-hint">Cadastre uma empresa para continuar.</span>}</fieldset><button className="button-primary" type="submit" disabled={!companies.length}><UserPlus size={15} /> Criar como pendente</button></form></div>
+    <div className="panel user-management-panel"><div className="panel-heading"><div><span className="section-kicker">USUÁRIOS</span><h3>{cloudMode ? 'Aprovar solicitação' : 'Adicionar acesso'}</h3></div><UsersRound size={18} /></div>{cloudMode && <p className="form-hint">A pessoa precisa criar a conta e confirmar o e-mail primeiro; depois informe aqui o mesmo e-mail e escolha as empresas.</p>}<form className="user-create-form" onSubmit={(event) => { event.preventDefault(); void onCreateUser(userName, userEmail, userRole, selectedCompanies).then(() => { setUserName(''); setUserEmail(''); setSelectedCompanies([]); }); }}><div className="user-create-fields"><label>{cloudMode ? 'Nome da conta' : 'Nome completo'}<input value={userName} onChange={(event) => setUserName(event.target.value)} placeholder="Nome da pessoa" required /></label><label>E-mail<input type="email" value={userEmail} onChange={(event) => setUserEmail(event.target.value)} placeholder="pessoa@empresa.com" required /></label><label>Perfil<select value={userRole} onChange={(event) => setUserRole(event.target.value as AccountRole)}>{Object.entries(roleLabels).map(([role, label]) => <option key={role} value={role}>{label}</option>)}</select></label></div><fieldset className="company-access-fieldset"><legend>Empresas que poderá acessar</legend>{companies.length ? companies.map((company) => <label key={company.id}><input type="checkbox" checked={selectedCompanies.includes(company.id!)} onChange={(event) => setSelectedCompanies((current) => event.target.checked ? [...current, company.id!] : current.filter((id) => id !== company.id))} /><span>{company.name}</span></label>) : <span className="form-hint">Cadastre uma empresa para continuar.</span>}</fieldset><button className="button-primary" type="submit" disabled={!companies.length}><UserPlus size={15} /> {cloudMode ? 'Aprovar e vincular' : 'Criar como pendente'}</button></form></div>
     <div className="panel table-panel access-users-table"><div className="table-toolbar"><div><strong>Acessos cadastrados</strong><span>Novos usuários aguardam aprovação do administrador.</span></div></div>{users.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>Usuário</th><th>Perfil</th><th>Empresas autorizadas</th><th>Situação</th><th>Ações</th></tr></thead><tbody>{users.map((user) => { const userCompanies = memberships.filter((membership) => membership.userId === user.id).map((membership) => companies.find((company) => company.id === membership.companyId)?.name).filter((name): name is string => Boolean(name)); return <tr key={user.id}><td><div className="user-cell"><strong>{user.name}</strong><small>{user.email}</small></div></td><td>{roleLabels[user.role]}</td><td><div className="company-tags">{userCompanies.length ? userCompanies.map((name) => <span key={name}>{name}</span>) : <span className="muted-cell">Sem empresas</span>}</div></td><td><span className={`access-status ${user.status}`}><i />{statusLabels[user.status]}</span></td><td><div className="access-actions">{user.status === 'active' ? <button className="button-secondary" type="button" onClick={() => void onUpdateStatus(user.id!, 'disabled')}>Desabilitar</button> : <button className="button-primary" type="button" onClick={() => void onUpdateStatus(user.id!, 'active')}>{user.status === 'pending' ? 'Permitir acesso' : 'Reativar'}</button>}{user.id !== currentUserId && <button className="delete-user-button" type="button" onClick={() => void onDeleteUser(user.id!)}>Excluir</button>}</div></td></tr>; })}</tbody></table></div> : <EmptyState icon={UsersRound} title="Nenhum usuário cadastrado" text="Adicione usuários para configurar acessos por empresa." />}</div>
   </section>;
+}
+
+function FullScreenMessage({ title, text }: { title: string; text: string }) {
+  return <main className="auth-page"><section className="auth-card"><span className="brand-mark"><ShoppingBag size={21} /></span><h1>{title}</h1><p>{text}</p><span className="loading-spinner" /></section></main>;
+}
+
+function AuthScreen({ mode, name, email, password, error, busy, canResend, setMode, setName, setEmail, setPassword, onSubmit, onResend }: {
+  mode: 'signin' | 'signup'; name: string; email: string; password: string; error: string; busy: boolean; canResend: boolean;
+  setMode: (mode: 'signin' | 'signup') => void; setName: (name: string) => void; setEmail: (email: string) => void; setPassword: (password: string) => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void; onResend: () => void;
+}) {
+  return <main className="auth-page"><section className="auth-card"><span className="brand-mark"><ShoppingBag size={21} /></span><span className="section-kicker">VENDAFÁCIL</span><h1>{mode === 'signin' ? 'Entre na sua conta' : 'Solicitar acesso'}</h1><p>{mode === 'signin' ? 'Acesse as empresas vinculadas ao seu usuário.' : 'O administrador geral aprovará seu acesso.'}</p><form className="form-stack" onSubmit={onSubmit}>{mode === 'signup' && <label>Nome completo<input autoComplete="name" value={name} onChange={(event) => setName(event.target.value)} required /></label>}<label>E-mail<input type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} required /></label><label>Senha<input type="password" autoComplete={mode === 'signin' ? 'current-password' : 'new-password'} value={password} onChange={(event) => setPassword(event.target.value)} minLength={8} required /></label>{error && <div className="auth-message" role="status">{error}</div>}<button className="button-primary full-button" type="submit" disabled={busy}>{busy ? 'Aguarde...' : mode === 'signin' ? 'Entrar' : 'Criar conta'}</button></form>{canResend && <button className="auth-mode-button" type="button" onClick={onResend} disabled={busy}>Reenviar link de confirmação</button>}<button className="auth-mode-button" type="button" onClick={() => setMode(mode === 'signin' ? 'signup' : 'signin')}>{mode === 'signin' ? 'Primeiro acesso? Solicitar conta' : 'Já tem conta? Entrar'}</button></section></main>;
+}
+
+function AccessGate({ status, error, onSignOut }: { status: AccountStatus | null; error: string; onSignOut: () => void }) {
+  const pending = status === 'pending';
+  return <main className="auth-page"><section className="auth-card"><span className={`auth-status-icon ${pending ? 'pending' : 'disabled'}`}>{pending ? <Clock3 size={22} /> : <TriangleAlert size={22} />}</span><span className="section-kicker">ACESSO À EMPRESA</span><h1>{pending ? 'Aguardando aprovação' : status === 'disabled' ? 'Acesso desabilitado' : 'Não foi possível carregar o perfil'}</h1><p>{pending ? 'Seu cadastro foi recebido. Você poderá acessar o sistema assim que o administrador geral aprovar sua conta.' : status === 'disabled' ? 'O administrador desabilitou este acesso. Entre em contato com a equipe responsável.' : 'Verifique se o administrador aplicou a migração do banco e tente novamente.'}</p>{error && <div className="auth-message">{error}</div>}<button className="button-secondary full-button" type="button" onClick={onSignOut}>Sair</button></section></main>;
 }
 
 function SalesAdvancedPanel({ products, cart, total, discountCents, discountMode, discountValue, payment, installmentCount, freightEnabled, freightCents, freightCourtesy, sales, budgets, filterSales, salesStart, salesEnd, setDiscountMode, setDiscountValue, setInstallmentCount, setFreightEnabled, setFreightCents, setFreightCourtesy, setFilterSales, setSalesStart, setSalesEnd, addGift, adjustGiftCart, saveBudget }: {
