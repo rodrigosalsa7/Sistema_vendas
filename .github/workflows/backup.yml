@@ -1,0 +1,47 @@
+name: Cópia diária do banco
+
+on:
+  schedule:
+    # 06:15 UTC = 03:15 em São Paulo
+    - cron: "15 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  copia:
+    name: Dump criptografado (guardado 30 dias)
+    runs-on: ubuntu-latest
+    # Só roda depois que os dois segredos forem cadastrados (veja docs/BACKUP.md).
+    if: ${{ vars.BACKUP_ATIVO == 'sim' }}
+    steps:
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+      - name: Dump do esquema, dos dados e dos papéis
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+          mkdir -p copia
+          supabase db dump --db-url "$SUPABASE_DB_URL" -f copia/esquema.sql
+          supabase db dump --db-url "$SUPABASE_DB_URL" --data-only --use-copy -f copia/dados.sql
+          supabase db dump --db-url "$SUPABASE_DB_URL" --role-only -f copia/papeis.sql
+          test -s copia/esquema.sql && test -s copia/dados.sql
+      - name: Criptografa (a cópia tem dados pessoais)
+        env:
+          BACKUP_SENHA: ${{ secrets.BACKUP_SENHA }}
+        run: |
+          set -euo pipefail
+          nome="banco-$(date -u +%Y-%m-%d)"
+          tar -czf "$nome.tar.gz" -C copia .
+          gpg --batch --yes --pinentry-mode loopback --passphrase "$BACKUP_SENHA" --symmetric --cipher-algo AES256 -o "$nome.tar.gz.gpg" "$nome.tar.gz"
+          rm -rf copia "$nome.tar.gz"
+          echo "ARQUIVO=$nome.tar.gz.gpg" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARQUIVO }}
+          path: ${{ env.ARQUIVO }}
+          retention-days: 30
+          if-no-files-found: error

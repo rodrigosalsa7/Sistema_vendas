@@ -1,51 +1,59 @@
 # VendaFácil
 
-Aplicação web responsiva e instalável (PWA) para vendas, clientes, produtos, estoque e controles básicos da loja.
+Sistema de vendas para lojas: balcão, orçamentos, estoque, clientes, recebimentos, recibos e caixa. Funciona no celular (PWA instalável) e no computador, com várias empresas no mesmo login.
+
+**Versão atual: 1.0.0.** No ar em https://sistema-vendas-black.vercel.app. Veja o [CHANGELOG.md](CHANGELOG.md).
+
+## Tecnologia
+
+Next.js 16 (App Router) + TypeScript + Tailwind CSS 4 + shadcn/ui · Supabase (PostgreSQL, Auth, Storage, RLS) · Zod · @react-pdf/renderer · ExcelJS · Vitest · Vercel.
+
+```
+src/
+  app/(auth)/          entrar, cadastro, recuperar e criar senha
+  app/(app)/vender     balcão (PDV)
+  app/(app)/orcamentos orçamentos, revisões e PDF
+  app/(app)/vendas     vendas, pagamentos, cancelamento e comprovante em PDF
+  app/(app)/receber    parcelas em aberto, atrasos e cartão a cair
+  app/(app)/...        produtos, catálogos, clientes, recibos, caixa, relatórios, configurações, empresas
+  components/venda/    vitrine, carrinho e balcão (usados no PDV e no orçamento)
+  components/comum/    compartilhar PDF (WhatsApp, e-mail), contato rápido, pagamento, busca
+  lib/calculos.ts      cálculos de venda (espelham o banco, com testes)
+  lib/dominio.ts       status, formas de pagamento, permissões por perfil, links de contato
+  lib/modulos.ts       o que cada perfil vê no menu e no botão (+)
+  proxy.ts             sessão, login obrigatório e saída após 30 min sem uso
+supabase/migrations/   esquema do banco, regras RLS, auditoria e migração dos dados da v0.5
+supabase/legado/       migrações da versão antiga (v0.1–v0.5), só para consulta
+```
+
+## Perfis
+
+| Perfil | O que faz |
+|---|---|
+| Administrador | Tudo, inclusive acessos, configurações e cópias de segurança |
+| Gerente | Vende, cadastra produtos, cancela e quita vendas, caixa e relatórios |
+| Vendedor | Balcão, orçamentos, clientes e recebimentos (não vê custos) |
+| Estoque | Produtos, entradas e ajustes de estoque, catálogos (não vê valores de venda) |
+| Financeiro | Recebimentos, estornos, caixa e relatórios |
+
+As mesmas regras valem no banco (RLS): o custo dos produtos fica numa tabela que o Vendedor não lê, o estoque só muda por movimentação registrada e pagamentos nunca são apagados (só estornados com motivo).
 
 ## Desenvolvimento
 
-Requisitos: Node.js e npm.
-
-```powershell
+```bash
+cp .env.example .env.local   # preencha com as chaves do Supabase
 npm install
-npm run dev
-```
-
-Para validar o build de produção:
-
-```powershell
+npm run dev                  # http://localhost:3000
+npm test                     # cálculos, validações, formatação
+npm run verificar-tipos
+npm run lint
 npm run build
-npm run preview
 ```
 
-## Recursos implementados
+## Banco de dados
 
-- Vendas com descontos, brindes, frete, parcelamento e geração de orçamento em PDF.
-- Cadastro e histórico de clientes; produtos, fotos, preços e estoque.
-- Catálogo PDF, recebíveis, relatórios locais e tema personalizável.
-- Empresas, usuários pendentes, vínculos por empresa e alternância de empresa.
-- Login, aprovação de usuários e dados por empresa no Supabase, com cópia local no IndexedDB e suporte a instalação como PWA.
+As migrações em `supabase/migrations/` são aplicadas em ordem (`npx supabase db push`). A `20261211200300_migrar_dados_v05.sql` traz empresas, usuários, clientes, produtos e catálogos da versão antiga e guarda as tabelas antigas no esquema `legado`.
 
 ## Versões
 
-A versão do sistema fica em `package.json` e aparece no menu lateral e em Configurações. A cada atualização publicada:
-
-1. Aumente a versão em `package.json` (MAJOR.MINOR.PATCH): PATCH para correções, MINOR para funcionalidades novas, MAJOR para mudanças grandes.
-2. Adicione a nova versão no topo de `src/changelog.ts`, com data, título e o que mudou. Esse texto aparece na tela de Novidades.
-
-O `npm run build` falha se as duas versões não baterem. Quem estiver com o app aberto recebe o aviso "Nova versão disponível" em até 5 minutos, e as novidades aparecem automaticamente na primeira abertura depois da atualização.
-
-## Supabase
-
-1. Defina `VITE_SUPABASE_URL` e `VITE_SUPABASE_ANON_KEY` em `.env.local` (e nas variáveis de ambiente da Vercel). Sem elas, o app roda em modo local de demonstração.
-2. No SQL Editor do Supabase, execute `supabase/migrations/20261210000000_initial_schema.sql` uma vez.
-3. Em Authentication → URL Configuration, coloque o endereço publicado em **Site URL** e em **Redirect URLs**.
-4. Crie sua conta pelo app ("Primeiro acesso? Solicitar conta") e confirme o e-mail.
-5. Execute `supabase/bootstrap_first_admin.sql` para tornar essa conta administrador geral e criar a empresa.
-6. Novos usuários solicitam conta pelo app; o administrador geral aprova em Configurações → Usuários e empresas.
-
-## Limites atuais
-
-Os dados de cada empresa são salvos no Supabase como um único documento versionado. O app baixa a versão mais recente antes de cada gravação e ao voltar para a janela. Se duas pessoas salvarem exatamente ao mesmo tempo, a segunda recebe um aviso e precisa refazer a operação. As permissões por perfil (vendedor, estoquista etc.) controlam usuários e empresas, mas ainda não restringem individualmente cada tipo de cadastro dentro da empresa.
-
-Para instalar no iPhone/iPad, abra o endereço HTTPS no Safari e use **Compartilhar → Adicionar à Tela de Início**. Android e navegadores desktop compatíveis oferecem a opção de instalar pelo próprio navegador.
+A cada atualização: subir a versão no `package.json`, adicionar a entrada no topo de `src/lib/changelog.ts` e do `CHANGELOG.md` e criar a etiqueta `git tag vX.Y.Z`. O build confere se as três versões batem.

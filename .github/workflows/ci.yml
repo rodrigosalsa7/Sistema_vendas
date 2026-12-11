@@ -1,0 +1,33 @@
+name: Verificação
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  verificar:
+    name: Versão, tipos, lint, testes e build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Versão e histórico batem
+        run: npm run conferir-versao
+      - name: Tipos
+        run: npm run verificar-tipos
+      - name: Lint
+        run: npm run lint
+      - name: Testes automáticos
+        run: npm test
+      - name: Build
+        run: npx next build
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: https://exemplo.supabase.co
+          NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: chave-de-build
+          NEXT_PUBLIC_SITE_URL: https://exemplo.com
+
