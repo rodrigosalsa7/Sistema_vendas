@@ -19,6 +19,12 @@ export interface EntradaChangelog {
 
 export const changelog: EntradaChangelog[] = [
   {
+    versao: "1.0.1",
+    data: "2026-12-11",
+    titulo: "Banco sempre no ar",
+    mudancas: ["O sistema faz uma checagem automática por dia, para o banco de dados não ser pausado nas semanas em que ninguém usa o app."],
+  },
+  {
     versao: "1.0.0",
     data: "2026-12-11",
     titulo: "VendaFácil novo: balcão, orçamentos, recibos e caixa",

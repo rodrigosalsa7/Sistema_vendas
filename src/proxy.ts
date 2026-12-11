@@ -5,7 +5,7 @@ import { NextResponse, type NextRequest } from "next/server";
 const INATIVIDADE_MIN = 30;
 export const COOKIE_ATIVIDADE = "vf_atividade";
 
-const PUBLICAS = ["/entrar", "/cadastro", "/recuperar-senha", "/auth/", "/api/versao", "/offline"];
+const PUBLICAS = ["/entrar", "/cadastro", "/recuperar-senha", "/auth/", "/api/versao", "/api/manter-ativo", "/offline"];
 
 /**
  * Executa antes de cada página:

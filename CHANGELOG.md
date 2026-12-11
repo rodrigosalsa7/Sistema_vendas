@@ -2,6 +2,13 @@
 
 Todas as mudanças do VendaFácil. A versão aparece no menu lateral e em “Novidades”.
 
+## [1.0.1] — 2026-12-11
+
+**Banco sempre no ar**
+
+- Tarefa diária da Vercel (`crons` em vercel.json, 12:00 UTC) chama `/api/manter-ativo`, que faz uma consulta leve no banco. O plano gratuito do Supabase pausa o projeto após 7 dias sem uso; com a consulta diária ele não chega a pausar.
+- A rota só responde à Vercel (cabeçalho `Authorization: Bearer CRON_SECRET`; variável sensível na Vercel).
+
 ## [1.0.0] — 2026-12-11
 
 **VendaFácil novo: balcão, orçamentos, recibos e caixa**
