@@ -19,6 +19,12 @@ export interface EntradaChangelog {
 
 export const changelog: EntradaChangelog[] = [
   {
+    versao: "1.0.2",
+    data: "2026-12-11",
+    titulo: "Correção do acesso",
+    mudancas: ["Corrigido o aviso de \"conta desativada\" ao entrar: as permissões de leitura do banco não tinham sido liberadas para quem está logado."],
+  },
+  {
     versao: "1.0.1",
     data: "2026-12-11",
     titulo: "Banco sempre no ar",

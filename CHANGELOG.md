@@ -2,6 +2,12 @@
 
 Todas as mudanças do VendaFácil. A versão aparece no menu lateral e em “Novidades”.
 
+## [1.0.2] — 2026-12-11
+
+**Correção do acesso**
+
+- Corrigido o aviso de "conta desativada" ao entrar. O projeto do Supabase não concede acesso automático às tabelas novas; a migração `20261211200400_permissoes_api.sql` concede o acesso básico e repete as restrições das migrações anteriores.
+
 ## [1.0.1] — 2026-12-11
 
 **Banco sempre no ar**
